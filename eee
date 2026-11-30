@@ -1,5 +1,6 @@
 --============================================================
--- DrawingLibrary v2.1  —  centralized, cached, throttled ESP
+-- DrawingLibrary v3.0
+-- Centralized · cached · throttled · occlusion-aware ESP
 --============================================================
 local DrawingLibrary = {}
 
@@ -10,7 +11,7 @@ DrawingLibrary.Subjects         = {}
 DrawingLibrary.SubjectListeners = {}
 DrawingLibrary.Debug            = false
 DrawingLibrary._systems         = {}
-DrawingLibrary.VERSION          = "2.1.0"
+DrawingLibrary.VERSION          = "3.0.0"
 
 local Players          = game:GetService("Players")
 local RunService       = game:GetService("RunService")
@@ -19,7 +20,7 @@ local LocalPlayer      = Players.LocalPlayer
 local Camera           = workspace.CurrentCamera
 
 --============================================================
--- GUI root (lazy)
+-- GUI root
 --============================================================
 local _gradGui
 local function getRoot()
@@ -63,9 +64,6 @@ end
 local function safeRemove(obj)
     if obj and obj.Remove then pcall(obj.Remove, obj) end
 end
-local function nowSec()
-    return os.clock()
-end
 
 --============================================================
 -- Subject system
@@ -92,7 +90,6 @@ end
 -- Player reference cache
 --============================================================
 local PlayerRefs = {}
-
 local function WatchPlayer(p)
     p.CharacterAdded:Connect(function() PlayerRefs[p] = nil end)
 end
@@ -168,7 +165,55 @@ local function GetCharacterBox(player)
 end
 
 --============================================================
--- Shared filters
+-- Occlusion cache  (visible / hidden per player)
+--============================================================
+local Occlusion = {
+    _cache   = {},       -- [player] = { visible = bool, tick = n }
+    _interval = 6,       -- recompute every N frames (≈10 Hz at 60fps)
+    _filter  = RaycastParams.new(),
+}
+Occlusion._filter.FilterType = Enum.RaycastFilterType.Exclude
+Occlusion._filter.IgnoreWater = true
+
+local function IsCharacterPart(inst)
+    if not inst then return false end
+    local m = inst:FindAncestorOfClass("Model")
+    while m do
+        if m:FindFirstChildOfClass("Humanoid") then return true end
+        m = m:FindAncestorOfClass("Model")
+    end
+    return false
+end
+
+local function RecomputeVisibility(player, refs)
+    if not refs or not refs.root or not refs.head then
+        return false
+    end
+    local origin = Camera.CFrame.Position
+    local target = refs.head.Position
+    local ignoreList = {}
+    if LocalPlayer.Character then table.insert(ignoreList, LocalPlayer.Character) end
+    if refs.character then table.insert(ignoreList, refs.character) end
+    Occlusion._filter.FilterDescendantsInstances = ignoreList
+    local dir = target - origin
+    local hit = workspace:Raycast(origin, dir, Occlusion._filter)
+    return hit == nil
+end
+
+local function GetVisibility(player)
+    if isSubject(player) then return true end
+    local entry = Occlusion._cache[player]
+    if entry and (FrameTick - entry.tick) < Occlusion._interval then
+        return entry.visible
+    end
+    local refs = GetPlayerRefs(player)
+    local visible = RecomputeVisibility(player, refs)
+    Occlusion._cache[player] = { visible = visible, tick = FrameTick }
+    return visible
+end
+
+--============================================================
+-- Filters
 --============================================================
 local function ShouldRenderPlayer(player, props)
     if not props.Visible then return false end
@@ -196,13 +241,24 @@ local function ShouldRenderPlayer(player, props)
     if props.TeammatesOnly and not (player.Team ~= nil
        and player.Team == LocalPlayer.Team) then return false end
     if props.VisibilityFilter and not props.VisibilityFilter(player) then return false end
+
+    -- Visibility gating
+    if props.VisibilityMode == "filter" and props.OnlyVisible then
+        if not GetVisibility(player) then return false end
+    end
     return true
 end
 
+-- Resolve final color for a player based on occlusion + VisibilityMode
 local function GetRenderColor(player, props, default)
     if props.ColorFilter then
         local c = props.ColorFilter(player)
         if c then return c end
+    end
+    if props.VisibilityMode == "color" then
+        local visible = GetVisibility(player)
+        if visible and props.VisibilityColor then return props.VisibilityColor end
+        if not visible and props.HiddenColor then return props.HiddenColor end
     end
     return props.Color or default
 end
@@ -270,7 +326,7 @@ local function ForEachTrackedPlayer(target, properties, objects, createFn, remov
 end
 
 --============================================================
--- Box bundle (used by box & corner-box)
+-- Box bundle
 --============================================================
 local function CreateBoxBundle(props)
     local outline = Drawing.new("Square")
@@ -317,14 +373,11 @@ local function CreateBoxBundle(props)
     return { outline = outline, border = border, corners = corners,
              frame = frame, uig = uig, _lastGradSig = nil }
 end
-
 local function DestroyBoxBundle(b)
-    safeRemove(b.outline)
-    safeRemove(b.border)
+    safeRemove(b.outline); safeRemove(b.border)
     for _, ln in ipairs(b.corners) do safeRemove(ln) end
     if b.frame then b.frame:Destroy() end
 end
-
 local function HideBoxBundle(b)
     if not b then return end
     b.outline.Visible = false
@@ -332,7 +385,6 @@ local function HideBoxBundle(b)
     b.frame.Visible   = false
     for _, ln in ipairs(b.corners) do ln.Visible = false end
 end
-
 local function UpdateBoxBundle(b, player, props, pos, size, spin)
     local color = GetRenderColor(player, props, Color3.new(1,1,1))
 
@@ -344,7 +396,6 @@ local function UpdateBoxBundle(b, player, props, pos, size, spin)
         b.outline.Transparency = props.Transparency or 1
         b.outline.Visible      = true
     end
-
     if b.border then
         if props.ShowBorder then
             b.border.Position  = pos
@@ -355,7 +406,6 @@ local function UpdateBoxBundle(b, player, props, pos, size, spin)
             b.border.Visible = false
         end
     end
-
     if props.Corner and b.corners and #b.corners == 8 then
         local segX, segY = size.X * 0.25, size.Y * 0.25
         local x1, y1, x2, y2 = pos.X, pos.Y, pos.X + size.X, pos.Y + size.Y
@@ -375,7 +425,6 @@ local function UpdateBoxBundle(b, player, props, pos, size, spin)
             ln.Visible      = true
         end
     end
-
     local gradOn = props.Gradient ~= false
     if gradOn and props.Fill ~= false and b.frame and b.uig then
         b.frame.Position             = UDim2.fromOffset(pos.X, pos.Y)
@@ -459,11 +508,13 @@ function DrawingLibrary:MakeBox(targetOrProperties, properties)
 
     system.UpdateVisible = function(self, s)
         props.Visible = s
-        if not s then
-            for _, b in pairs(objects) do HideBoxBundle(b) end
-        end
+        if not s then for _, b in pairs(objects) do HideBoxBundle(b) end end
     end
     system.UpdateColor          = function(self, c) props.Color = c end
+    system.UpdateVisibilityMode = function(self, mode) props.VisibilityMode = mode end
+    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
+    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
+    system.UpdateOnlyVisible     = function(self, b) props.OnlyVisible = b end
     system.UpdateThickness      = function(self, t) props.Thickness = t end
     system.UpdateGradientColors = function(self, cols)
         props.GradientColors = cols
@@ -589,6 +640,10 @@ function DrawingLibrary:MakeText(targetOrProperties, properties)
     end
     system.UpdateText   = function(self, v) props.Text = v; for _, b in pairs(objects) do b._lastText = nil end end
     system.UpdateColor  = function(self, c) props.Color = c end
+    system.UpdateVisibilityMode = function(self, m) props.VisibilityMode = m end
+    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
+    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
+    system.UpdateOnlyVisible     = function(self, b) props.OnlyVisible = b end
     system.UpdateSize   = function(self, s) props.Size = s end
     system.UpdateFont   = function(self, f) props.Font = f end
     system.UpdateTeamCheck = function(self, s) props.IgnoreTeammates = s end
@@ -674,6 +729,10 @@ function DrawingLibrary:MakeLine(targetOrProperties, properties)
 
     system.UpdateVisible   = function(self, s) props.Visible = s end
     system.UpdateColor     = function(self, c) props.Color = c end
+    system.UpdateVisibilityMode  = function(self, m) props.VisibilityMode = m end
+    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
+    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
+    system.UpdateOnlyVisible     = function(self, b) props.OnlyVisible = b end
     system.UpdateThickness = function(self, t) props.Thickness = t end
     system.UpdateTeamCheck = function(self, s) props.IgnoreTeammates = s end
     system.Destroy = function(self)
@@ -688,26 +747,19 @@ end
 -- MakeSkeleton
 --============================================================
 local R15_BONES = {
-    { "Head",          "UpperTorso"     },
-    { "UpperTorso",    "LowerTorso"     },
-    { "UpperTorso",    "LeftUpperArm"   },
-    { "LeftUpperArm",  "LeftLowerArm"   },
-    { "LeftLowerArm",  "LeftHand"       },
-    { "UpperTorso",    "RightUpperArm"  },
-    { "RightUpperArm", "RightLowerArm"  },
-    { "RightLowerArm", "RightHand"      },
-    { "LowerTorso",    "LeftUpperLeg"   },
-    { "LeftUpperLeg",  "LeftLowerLeg"   },
-    { "LeftLowerLeg",  "LeftFoot"       },
-    { "LowerTorso",    "RightUpperLeg"  },
-    { "RightUpperLeg", "RightLowerLeg"  },
-    { "RightLowerLeg", "RightFoot"      },
+    { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" },
+    { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" },
+    { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" },
+    { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" },
+    { "RightLowerLeg", "RightFoot" },
 }
 local R6_BONES = {
-    { "Head",  "Torso"     },
-    { "Torso", "Left Arm"  },
-    { "Torso", "Right Arm" },
-    { "Torso", "Left Leg"  },
+    { "Head", "Torso" }, { "Torso", "Left Arm" },
+    { "Torso", "Right Arm" }, { "Torso", "Left Leg" },
     { "Torso", "Right Leg" },
 }
 
@@ -749,12 +801,7 @@ function DrawingLibrary:MakeSkeleton(target, properties)
                     for _, ln in ipairs(b.lines) do ln.Visible = false end
                     return
                 end
-                local bones
-                if refs.character:FindFirstChild("UpperTorso") then
-                    bones = R15_BONES
-                else
-                    bones = R6_BONES
-                end
+                local bones = refs.character:FindFirstChild("UpperTorso") and R15_BONES or R6_BONES
                 local color = GetRenderColor(player, props, Color3.new(1,1,1))
                 local idx = 1
                 for _, pair in ipairs(bones) do
@@ -787,6 +834,10 @@ function DrawingLibrary:MakeSkeleton(target, properties)
 
     system.UpdateVisible   = function(self, s) props.Visible = s end
     system.UpdateColor     = function(self, c) props.Color = c end
+    system.UpdateVisibilityMode  = function(self, m) props.VisibilityMode = m end
+    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
+    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
+    system.UpdateOnlyVisible     = function(self, b) props.OnlyVisible = b end
     system.UpdateThickness = function(self, t) props.Thickness = t end
     system.UpdateTeamCheck = function(self, s) props.IgnoreTeammates = s end
     system.Destroy = function(self)
@@ -846,6 +897,10 @@ function DrawingLibrary:MakeHeadDot(target, properties)
     end
     system.UpdateVisible = function(self, s) props.Visible = s end
     system.UpdateColor   = function(self, c) props.Color = c end
+    system.UpdateVisibilityMode  = function(self, m) props.VisibilityMode = m end
+    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
+    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
+    system.UpdateOnlyVisible     = function(self, b) props.OnlyVisible = b end
     system.Destroy = function(self)
         for p in pairs(objects) do removeFor(p) end
         self._destroyed = true
@@ -907,6 +962,10 @@ function DrawingLibrary:MakeDistance(target, properties)
     end
     system.UpdateVisible = function(self, s) props.Visible = s end
     system.UpdateColor   = function(self, c) props.Color = c end
+    system.UpdateVisibilityMode  = function(self, m) props.VisibilityMode = m end
+    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
+    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
+    system.UpdateOnlyVisible     = function(self, b) props.OnlyVisible = b end
     system.Destroy = function(self)
         for p in pairs(objects) do removeFor(p) end
         self._destroyed = true
@@ -969,6 +1028,10 @@ function DrawingLibrary:MakeArrow(target, properties)
     end
     system.UpdateVisible = function(self, s) props.Visible = s end
     system.UpdateColor   = function(self, c) props.Color = c end
+    system.UpdateVisibilityMode  = function(self, m) props.VisibilityMode = m end
+    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
+    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
+    system.UpdateOnlyVisible     = function(self, b) props.OnlyVisible = b end
     system.Destroy = function(self)
         for p in pairs(objects) do removeFor(p) end
         self._destroyed = true
@@ -1022,11 +1085,9 @@ function DrawingLibrary:MakeHealthBar(target, properties)
         return props.GradientColors or {
             Color3.fromRGB(255,0,0), Color3.fromRGB(255,200,0), Color3.fromRGB(0,255,0) }
     end
-
     local function createFor(player)
         if player == LocalPlayer and not props.ShowLocal then return end
         if objects[player] then return end
-
         local bg = Instance.new("Frame")
         bg.BorderSizePixel        = 0
         bg.BackgroundColor3       = props.BackgroundColor or Color3.fromRGB(0,0,0)
@@ -1253,6 +1314,83 @@ function DrawingLibrary:MakeHighlight(targetOrProperties, properties)
 end
 
 --============================================================
+-- MakeChams  (full occlusion: shows through walls via AlwaysOnTop highlight)
+--============================================================
+function DrawingLibrary:MakeChams(target, properties)
+    if type(target) ~= "string" then return end
+    local props = properties or {}
+    local system = CreateSystem(props)
+    local hlList = {}
+    local conns = {}
+
+    local function createFor(player)
+        if player == LocalPlayer and not props.ShowLocal then return end
+        if hlList[player] then return end
+
+        local function build(char)
+            if hlList[player] then hlList[player]:Destroy() end
+            local hl = Instance.new("Highlight")
+            hl.Adornee             = char
+            hl.Parent              = props.Parent or getRoot()
+            hl.FillColor           = props.Color or Color3.fromRGB(255,125,247)
+            hl.OutlineColor        = props.OutlineColor or props.Color or Color3.fromRGB(255,125,247)
+            hl.FillTransparency    = props.FillTransparency or 0.4
+            hl.OutlineTransparency = props.OutlineTransparency or 0
+            hl.DepthMode           = Enum.HighlightDepthMode.AlwaysOnTop   -- ← shows through walls
+            hl.Enabled             = props.Visible ~= false
+            hlList[player] = hl
+        end
+        if player.Character then build(player.Character) end
+        table.insert(conns, player.CharacterAdded:Connect(build))
+    end
+
+    local function removeFor(player)
+        local hl = hlList[player]
+        if hl then hl:Destroy(); hlList[player] = nil end
+    end
+
+    ForEachTrackedPlayer(target, props, hlList, createFor, removeFor)
+
+    system._render = function(self)
+        for player, hl in pairs(hlList) do
+            if hl.Parent then
+                local ok, want = pcall(function()
+                    if not ShouldRenderPlayer(player, props) then return false end
+                    return true
+                end)
+                hl.Enabled = ok and want or false
+                hl.FillColor    = GetRenderColor(player, props, Color3.fromRGB(255,125,247))
+                hl.OutlineColor = props.OutlineColor or props.Color or Color3.fromRGB(255,125,247)
+                if props.TeamColors then
+                    local team = player.Team
+                    local color = (team and props.TeamColors[team.Name])
+                        or props.TeamColors.Default
+                    if color then
+                        hl.FillColor    = color
+                        hl.OutlineColor = color
+                    end
+                end
+            end
+        end
+    end
+
+    system.UpdateVisible   = function(self, s) props.Visible = s end
+    system.UpdateColor     = function(self, c) props.Color = c end
+    system.UpdateVisibilityMode  = function(self, m) props.VisibilityMode = m end
+    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
+    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
+    system.UpdateTeamCheck = function(self, s) props.IgnoreTeammates = s end
+    system.Destroy = function(self)
+        for _, c in ipairs(conns) do safeDisconnect(c) end
+        for _, hl in pairs(hlList) do if hl.Parent then hl:Destroy() end end
+        hlList = {}; conns = {}
+        self._destroyed = true
+    end
+    system.Remove = function(self) self:Destroy() end
+    return RegisterSystem(system)
+end
+
+--============================================================
 -- MakeCircle
 --============================================================
 function DrawingLibrary:MakeCircle(properties)
@@ -1370,7 +1508,6 @@ function DrawingLibrary:MakeFov(properties)
         return closest
     end
 
-    -- compat: UpdateWallCheck / UpdateTeamCheck / UpdateGradient / UpdateFill
     system.UpdateWallCheck = function(self, s) props.CheckWalls = s end
     system.UpdateTeamCheck = function(self, s) props.IgnoreTeammates = s end
     system.UpdateGradient  = function(self, s) props.Gradient = s end
@@ -1397,6 +1534,7 @@ function DrawingLibrary:ClearAll()
         if i.Destroy then pcall(i.Destroy, i) end
     end
     self.Instances = {}
+    Occlusion._cache = {}
 end
 
 return DrawingLibrary
