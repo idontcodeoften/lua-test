@@ -1,0 +1,2158 @@
+local LIBRARY_URL = "https://raw.githubusercontent.com/wrhf1/main/refs/heads/main/vitality.lua"
+local DRAWING_URL = "https://raw.githubusercontent.com/idontcodeoften/lua-test/refs/heads/main/eee"
+local TAHOMA_B64_URL = "https://raw.githubusercontent.com/wrhf1/main/refs/heads/main/tahoma.b64"
+local FORTNITE_B64_URL = "https://raw.githubusercontent.com/wrhf1/main/refs/heads/main/fortnite.b64"
+
+local Library = loadstring(game:HttpGet(LIBRARY_URL))()
+local DrawingLib = loadstring(game:HttpGet(DRAWING_URL))()
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local lp = Players.LocalPlayer
+
+local Flags = Library.Flags
+
+-- ═══════════ STATE ═══════════
+-- Debug mode gates the module-found/hook-status warn() spam that used to fire
+-- unconditionally on every load. Off by default; flip the "Debug" toggle on the
+-- Settings section to see module-resolution diagnostics in the console.
+DEBUG_MODE = false
+local function dbg(...)
+	if DEBUG_MODE then warn(...) end
+end
+
+local aimOn, hitPart = false, "Head"
+
+local noDropOn, noRecoilOn, recoilRevOn, noSpreadOn = false, false, false, false
+local wallbangOn, teleportOn = false, false
+local tpBack = 6
+
+local autoFireOn, disableAfterDeath = false, false
+local autoFireAllMode, autoReloadOn, autoFireQueueIndex = false, false, 0
+local autoFireLockedTarget = nil
+Players.PlayerRemoving:Connect(function(p)
+	if autoFireLockedTarget == p then autoFireLockedTarget = nil end
+end)
+local lastKillCount = lp:GetAttribute("Kills") or 0
+
+local legitAimOn, legitAimToggle, legitAimKeyHeld = false, false, false
+local legitFovRadius, legitSmoothness, legitUseHold, legitPart = 120, 0.25, true, "Head"
+
+local renderDistance = 10000
+local nameFontChoice = "Tahoma"
+
+-- ESP team filter state (shared across all ESP objects)
+local espIgnoreTeammates = true
+
+-- ═══════════ FOV / SNAP ═══════════
+local SILENT_AIM_FOV_RADIUS = 150
+local fovEnabled = true
+local Fov = DrawingLib:MakeFov({
+	Radius = SILENT_AIM_FOV_RADIUS, Visible = false, Gradient = false,
+	Color = Color3.fromRGB(255, 255, 255), OutlineColor = Color3.new(0, 0, 0),
+	Thickness = 1.5, Transparency = 0.8, IgnoreTeammates = true,
+})
+local function legitFovWants()
+	return legitAimOn and (legitUseHold and legitAimKeyHeld or legitAimToggle)
+end
+local function refreshFov()
+	local silentWants = aimOn
+	local legitWants  = legitFovWants()
+	Fov:UpdateRadius(legitWants and legitFovRadius or SILENT_AIM_FOV_RADIUS)
+	Fov:UpdateVisible(fovEnabled and (silentWants or legitWants))
+end
+
+local function getMuzzleWorldPos()
+	local char = lp.Character
+	local tool = char and char:FindFirstChildOfClass("Tool")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if tool then
+		local handle = tool:FindFirstChild("Handle") or tool:FindFirstChildWhichIsA("BasePart")
+		if handle then return handle.Position end
+	end
+	return root and root.Position or workspace.CurrentCamera.CFrame.Position
+end
+
+local SilentAimLine = DrawingLib:MakeLine({
+	Visible = false, Color = Color3.fromRGB(255, 255, 255),
+	OutlineColor = Color3.new(0, 0, 0), Thickness = 1.5, Transparency = 0.8,
+})
+local AutoFireLine = DrawingLib:MakeLine({
+	Visible = false, Color = Color3.fromRGB(255, 255, 255),
+	OutlineColor = Color3.new(0, 0, 0), Thickness = 1.5, Transparency = 0.8,
+})
+local silentAimLineOn, autoFireLineOn = false, false
+
+local function updateSnapLine(lineObj, enabled, targetPart)
+	if not enabled or not targetPart then
+		lineObj.Object.Visible = false
+		return
+	end
+	local fromScreen, fromOnScreen = workspace.CurrentCamera:WorldToViewportPoint(getMuzzleWorldPos())
+	local toScreen, toOnScreen = workspace.CurrentCamera:WorldToViewportPoint(targetPart.Position)
+	if fromOnScreen and toOnScreen then
+		lineObj.Object.From = Vector2.new(fromScreen.X, fromScreen.Y)
+		lineObj.Object.To = Vector2.new(toScreen.X, toScreen.Y)
+		lineObj.Object.Visible = true
+	else
+		lineObj.Object.Visible = false
+	end
+end
+
+-- ═══════════ HELPERS ═══════════
+local function getReferencePoint()
+	local vp = workspace.CurrentCamera.ViewportSize
+	return Vector2.new(vp.X / 2, vp.Y / 2)
+end
+
+local function resolveModulePathEarly(path)
+	local node = ReplicatedStorage
+	for _, seg in ipairs(path) do node = node and node:FindFirstChild(seg) end
+	if node and node:IsA("ModuleScript") then
+		local ok, mod = pcall(require, node)
+		if ok and type(mod) == "table" then return mod end
+	end
+	return nil
+end
+local wbMaterials    = resolveModulePathEarly({"Shared","Ballistics","ProjectileMaterials"})
+local wbWeaponConfig  = resolveModulePathEarly({"Shared","WeaponConfigManager"})
+
+-- ═══════════ REAL PENETRATION CHECK ═══════════
+local function getCurrentWeaponPenetration()
+	local char = lp.Character
+	local tool = char and char:FindFirstChildOfClass("Tool")
+	if not (tool and wbWeaponConfig) then return 0 end
+	local ok, cfg = pcall(function() return wbWeaponConfig:GetMuzzleConfig(tool.Name, 1) end)
+	if not ok or not cfg or not cfg.BulletSettings then return 0 end
+	local bullet = cfg.BulletSettings[1]
+	if not bullet then return 0 end
+	return (bullet.Penetration or 0) / 10
+end
+
+-- Name-based heuristic kept as a fallback (fragile — depends on the map using these
+-- exact part names), but a CollectionService tag now takes priority: tag any part
+-- "ByteSenseNonWall" in-game and it's always treated as non-solid for wallbang
+-- purposes, regardless of what it's named.
+local NON_WALL_NAMES = { terrain = true, ground = true, landscape = true, baseplate = true }
+local CollectionService = game:GetService("CollectionService")
+local NON_WALL_TAG = "ByteSenseNonWall"
+
+local function isNonWallPart(part)
+	if CollectionService:HasTag(part, NON_WALL_TAG) then return true end
+	return NON_WALL_NAMES[part.Name:lower()] == true
+end
+
+local function canBulletReach(origin, targetPos, excludeInstances)
+	if not wbMaterials then return true end
+	local budget = getCurrentWeaponPenetration()
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = table.clone(excludeInstances)
+
+	local pos = origin
+	local dir = (targetPos - origin)
+	if dir.Magnitude < 0.001 then return true end
+	dir = dir.Unit
+
+	for _ = 1, 16 do
+		local dist = (targetPos - pos).Magnitude
+		if dist < 0.5 then return true end
+		local result = workspace:Raycast(pos, (targetPos - pos), params)
+		if not result then return true end
+
+		local hitInstance = result.Instance
+		local hitChar = hitInstance:FindFirstAncestorOfClass("Model")
+		local isCharacter = hitChar and hitChar:FindFirstChildOfClass("Humanoid") ~= nil
+		if isCharacter then return true end
+
+		if hitInstance:IsA("Terrain") or hitInstance == workspace.Terrain then return false end
+		if isNonWallPart(hitInstance) then return false end
+
+		if hitInstance.CanCollide == false and hitInstance.Transparency >= 0.9 then
+			table.insert(params.FilterDescendantsInstances, hitInstance)
+			continue
+		end
+
+		local penThreshold = hitInstance:GetAttribute("PenThreshold")
+		if type(penThreshold) == "number" and budget < penThreshold then return false end
+
+		local distToHit = (targetPos - result.Position).Magnitude
+		if distToHit <= 0.25 then return false end
+
+		local exitParams = RaycastParams.new()
+		exitParams.FilterType = Enum.RaycastFilterType.Include
+		exitParams.FilterDescendantsInstances = { hitInstance }
+		local probeLen = math.min(budget * 2 + 1, distToHit - 0.1, 15)
+		if probeLen <= 0.1 then return false end
+		local exitResult = workspace:Raycast(result.Position + dir * probeLen, -dir * probeLen, exitParams)
+		if not exitResult then return false end
+
+		local thickness = (exitResult.Position - result.Position):Dot(dir)
+		if thickness <= 0.05 then return false end
+		if (exitResult.Position - origin).Magnitude >= (targetPos - origin).Magnitude then return false end
+
+		local penFactor = wbMaterials.getPenetration(hitInstance.Material)
+		if not penFactor or penFactor <= 0 then return false end
+		local cost = thickness * penFactor
+		if cost > budget then return false end
+		budget -= cost
+
+		table.insert(params.FilterDescendantsInstances, hitInstance)
+		pos = exitResult.Position + dir * 0.05
+		local remaining = (targetPos - pos).Magnitude
+		if remaining <= 0.3 then return true end
+	end
+	return false
+end
+
+local function isValidTarget(player, origin, refPoint, params)
+	if player == lp then return false, nil, nil end
+	local c = player.Character
+	local root = c and c:FindFirstChild("HumanoidRootPart")
+	if not root then return false, nil, nil end
+	if player.Team and player.Team == lp.Team then return false, nil, nil end
+	local h = c:FindFirstChildOfClass("Humanoid")
+	if not h or h.Health <= 0 then return false, nil, nil end
+	local tp = c:FindFirstChild("Head") or root
+	local sp, on = workspace.CurrentCamera:WorldToViewportPoint(tp.Position)
+	if not on then return false, nil, nil end
+	local d = (Vector2.new(sp.X, sp.Y) - refPoint).Magnitude
+	local canReach = canBulletReach(origin, tp.Position, params.FilterDescendantsInstances)
+	return true, d, not canReach
+end
+
+-- ═══════════ PRIORITY PLAYER LIST ═══════════
+local PlayerPriorityList = nil
+
+local function getPriorityTarget()
+	if not PlayerPriorityList then return nil end
+
+	local c = lp.Character
+	local head = c and c:FindFirstChild("Head")
+	if not head then return nil end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { c }
+
+	local bestVisible, bestHidden = nil, nil
+
+	for _, p in ipairs(Players:GetPlayers()) do
+		if PlayerPriorityList:GetPriority(p) == "Enemy" then
+			local pc = p.Character
+			local root = pc and pc:FindFirstChild("HumanoidRootPart")
+			local h = pc and pc:FindFirstChildOfClass("Humanoid")
+			if root and h and h.Health > 0 and not (p.Team and p.Team == lp.Team) then
+				local tp = pc:FindFirstChild("Head") or root
+				local canReach = canBulletReach(head.Position, tp.Position, params.FilterDescendantsInstances)
+				if canReach and not bestVisible then bestVisible = p end
+				if not canReach and not bestHidden then bestHidden = p end
+			end
+		end
+	end
+
+	if bestVisible then return bestVisible, false end
+	if bestHidden then return bestHidden, true end
+	return nil, false
+end
+
+local function pickAutoFireLockTarget()
+	local priority = getPriorityTarget()
+	if priority then return priority end
+
+	local c = lp.Character
+	local head = c and c:FindFirstChild("Head")
+	if not head then return nil end
+	local ref = getReferencePoint()
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { c }
+	local best, bestDist = nil, math.huge
+	for _, p in ipairs(Players:GetPlayers()) do
+		local ok, d = isValidTarget(p, head.Position, ref, params)
+		if ok and d < bestDist then
+			bestDist = d
+			best = p
+		end
+	end
+	return best
+end
+
+local function getVisibleTargets()
+	local c = lp.Character
+	local head = c and c:FindFirstChild("Head")
+	if not head then return {} end
+	local ref = getReferencePoint()
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { c }
+	local list = {}
+	for _, p in ipairs(Players:GetPlayers()) do
+		local ok, d, b = isValidTarget(p, head.Position, ref, params)
+		if ok and not b then table.insert(list, { player = p, dist = d }) end
+	end
+	table.sort(list, function(a, b) return a.dist < b.dist end)
+	local out = {}
+	for i, e in ipairs(list) do out[i] = e.player end
+	return out
+end
+
+local WALLBANG_OFFSETS = {
+	Vector3.new(0, 0, 0),
+	Vector3.new(0, -1.5, 0),
+	Vector3.new(0, 1.5, 0),
+	Vector3.new(-1.5, 0, 0),
+	Vector3.new(1.5, 0, 0),
+	Vector3.new(-1.5, -1.5, 0),
+	Vector3.new(1.5, -1.5, 0),
+	Vector3.new(-1.5, 1.5, 0),
+	Vector3.new(1.5, 1.5, 0),
+	Vector3.new(0, -3, 0),
+	Vector3.new(0, 3, 0),
+	Vector3.new(-3, 0, 0),
+	Vector3.new(3, 0, 0),
+}
+
+local function findPiercingShot(origin, targetPos, excludeInstances)
+	local camera = workspace.CurrentCamera
+	local right = camera.CFrame.RightVector
+	local up = camera.CFrame.UpVector
+
+	for _, offset in ipairs(WALLBANG_OFFSETS) do
+		local candidateOrigin = origin + right * offset.X + up * offset.Y
+		if canBulletReach(candidateOrigin, targetPos, excludeInstances) then
+			return candidateOrigin, (targetPos - candidateOrigin).Unit
+		end
+	end
+	return origin, (targetPos - origin).Unit
+end
+
+-- Returns both the aimed-at part AND its player (the latter is needed by callers
+-- that want to apply movement prediction, since velocity is tracked per-player).
+local function pickTargetForShot()
+	local ref = getReferencePoint()
+	local c = lp.Character
+	local head = c and c:FindFirstChild("Head")
+	if not head then return nil, nil end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { c }
+	local best, bestPlayer, bestScore = nil, nil, math.huge
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= lp and (p.Team == nil or p.Team ~= lp.Team) then
+			local pc = p.Character
+			local h = pc and pc:FindFirstChildOfClass("Humanoid")
+			if h and h.Health > 0 then
+				local part = pc:FindFirstChild("Head") or pc:FindFirstChild("HumanoidRootPart")
+				if part then
+					local sp, on = workspace.CurrentCamera:WorldToViewportPoint(part.Position)
+					if on then
+						local score = (Vector2.new(sp.X, sp.Y) - ref).Magnitude
+						if score < bestScore then bestScore = score; best = part; bestPlayer = p end
+					end
+				end
+			end
+		end
+	end
+	return best, bestPlayer
+end
+
+-- ═══════════ HOOK HELPERS ═══════════
+local function patchTable(container, key, factory)
+	if type(container) ~= "table" then return false end
+	local orig = rawget(container, key)
+	if type(orig) ~= "function" then return false end
+	local newFn = factory(orig)
+	rawset(container, key, newFn)
+	if getgc then
+		for _, obj in ipairs(getgc(true)) do
+			if type(obj) == "table" and rawget(obj, key) == orig then
+				rawset(obj, key, newFn)
+			end
+		end
+	end
+	return true
+end
+
+local function resolveModulePath(path)
+	local node = ReplicatedStorage
+	for _, seg in ipairs(path) do node = node and node:FindFirstChild(seg) end
+	if node and node:IsA("ModuleScript") then
+		local ok, mod = pcall(require, node)
+		if ok and type(mod) == "table" then return mod end
+	end
+	return nil
+end
+local function fallbackScan(name)
+	for _, obj in ipairs(game:GetDescendants()) do
+		if obj:IsA("ModuleScript") and obj.Name == name then
+			local ok, mod = pcall(require, obj)
+			if ok and type(mod) == "table" then return mod end
+		end
+	end
+	return nil
+end
+
+local wbWeaponSource = resolveModulePath({"Shared","Ballistics","Sources","WeaponSource"}) or fallbackScan("WeaponSource")
+local wbTrajectory   = resolveModulePath({"Shared","Ballistics","Trajectory"}) or fallbackScan("Trajectory")
+local wbShotCodec    = resolveModulePath({"Shared","Ballistics","ShotCodec"}) or fallbackScan("ShotCodec")
+wbMaterials = wbMaterials or fallbackScan("ProjectileMaterials")
+wbWeaponConfig = wbWeaponConfig or fallbackScan("WeaponConfigManager")
+local RecoilC        = resolveModulePath({"Client","Tools","Weapon","controllers","RecoilController"}) or fallbackScan("RecoilController")
+local wbHipAim       = resolveModulePath({"Client","Tools","Weapon","controllers","HipAim"}) or fallbackScan("HipAim")
+local wbWeaponClass  = resolveModulePath({"Client","Tools","Weapon"}) or fallbackScan("Weapon")
+
+dbg("[ByteSense] WeaponSource:", wbWeaponSource and "FOUND" or "MISSING")
+dbg("[ByteSense] Trajectory:", wbTrajectory and "FOUND" or "MISSING")
+dbg("[ByteSense] ShotCodec:", wbShotCodec and "FOUND" or "MISSING")
+dbg("[ByteSense] ProjectileMaterials:", wbMaterials and "FOUND" or "MISSING")
+dbg("[ByteSense] WeaponConfigManager:", wbWeaponConfig and "FOUND" or "MISSING")
+dbg("[ByteSense] RecoilController:", RecoilC and "FOUND" or "MISSING")
+dbg("[ByteSense] HipAim:", wbHipAim and "FOUND" or "MISSING")
+dbg("[ByteSense] Weapon class:", wbWeaponClass and "FOUND" or "MISSING")
+dbg("[ByteSense] ShotCodec.encodeFire:", (wbShotCodec and type(wbShotCodec.encodeFire) == "function") and "FUNCTION" or "MISSING")
+
+-- ═══════════ BULLET CURVE ═══════════
+-- Curve works by deflecting the aim direction each shot by a perpendicular
+-- offset that rotates over time (phase). The deflection is applied in the
+-- ClientFire hook after prediction, before the direction is sent to the server.
+-- Shape:
+--   Spin    – offset rotates steadily around the aim axis (clockwise sweep)
+--   Arc     – offset swings left-right only (horizontal sine)
+--   Spiral  – like Spin but amplitude grows then snaps back each cycle
+local bulletCurveOn       = false
+local bulletCurveShape    = "Spin"   -- "Spin" | "Arc" | "Spiral"
+local bulletCurveStrength = 0.08     -- max angular offset in radians (0 = straight, ~0.3 = very wide)
+local bulletCurveSpeed    = 1.5      -- phase increment per shot
+local bulletCurvePhase    = 0        -- running angle, updated each shot
+
+-- Returns a world-space up vector perpendicular to `dir` (used to build the
+-- offset basis). Falls back to world Y if dir is nearly parallel to it.
+local function perpendicularUp(dir)
+    local worldUp = Vector3.new(0, 1, 0)
+    if math.abs(dir:Dot(worldUp)) > 0.98 then
+        worldUp = Vector3.new(1, 0, 0)
+    end
+    return dir:Cross(worldUp).Unit
+end
+
+-- Apply bullet curve deflection to an already-normalised aim direction.
+-- Returns the deflected direction (also normalised).
+local function applyBulletCurve(aimDir)
+    if not bulletCurveOn or bulletCurveStrength <= 0 then return aimDir end
+
+    -- Build an orthonormal basis: right and up perpendicular to aimDir
+    local right = perpendicularUp(aimDir)
+    local up    = aimDir:Cross(right).Unit   -- true "up" in the aim plane
+
+    local offX, offY = 0, 0
+    if bulletCurveShape == "Spin" then
+        offX = math.cos(bulletCurvePhase)
+        offY = math.sin(bulletCurvePhase)
+    elseif bulletCurveShape == "Arc" then
+        offX = math.sin(bulletCurvePhase)
+        offY = 0
+    elseif bulletCurveShape == "Spiral" then
+        -- amplitude pulses 0→1→0 over each full revolution
+        local amp = 0.5 - 0.5 * math.cos(bulletCurvePhase)
+        offX = math.cos(bulletCurvePhase) * amp
+        offY = math.sin(bulletCurvePhase) * amp
+    end
+
+    -- Deflect the aim direction by the computed offset
+    local deflected = aimDir + right * (offX * bulletCurveStrength)
+                             + up    * (offY * bulletCurveStrength)
+    return deflected.Unit
+end
+
+-- ═══════════ PREDICTION ═══════════
+-- Moved above the Wallbang/Teleport and Auto Fire hooks (previously this sat right
+-- before the Silent Aim hook) so those hooks can also use predictPosition/
+-- getPlayerVelocity as upvalues — Lua resolves locals lexically, so a hook defined
+-- above this block could never have seen these functions even though it only runs
+-- later at runtime.
+-- Track each enemy's velocity by sampling their HumanoidRootPart position each frame.
+-- We keep a small rolling window so we can smooth out jitter.
+
+PREDICTION_WINDOW = 6     -- frames to average velocity over (module-level, writable by UI slider)
+local predictionOn       = false
+local predictionStrength = 1.0
+local predictionMethod   = "Linear"
+
+local playerVelHistory = {}  -- [player] = { {pos, t}, ... }
+
+RunService.Heartbeat:Connect(function()
+	local now = os.clock()
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player == lp then continue end
+		local c = player.Character
+		local root = c and c:FindFirstChild("HumanoidRootPart")
+		if not root then
+			playerVelHistory[player] = nil
+			continue
+		end
+		local hist = playerVelHistory[player]
+		if not hist then
+			hist = {}
+			playerVelHistory[player] = hist
+		end
+		table.insert(hist, { pos = root.Position, t = now })
+		-- trim to window size
+		while #hist > PREDICTION_WINDOW + 1 do
+			table.remove(hist, 1)
+		end
+	end
+end)
+
+Players.PlayerRemoving:Connect(function(p)
+	playerVelHistory[p] = nil
+end)
+
+-- Returns the smoothed current velocity (studs/sec) for a player.
+local function getPlayerVelocity(player)
+	local hist = playerVelHistory[player]
+	if not hist or #hist < 2 then return Vector3.zero end
+	-- weighted average: newer samples get higher weight
+	local totalWeight = 0
+	local weightedVel = Vector3.zero
+	for i = 2, #hist do
+		local dt = hist[i].t - hist[i-1].t
+		if dt > 0 then
+			local vel = (hist[i].pos - hist[i-1].pos) / dt
+			local weight = i  -- linearly increasing weight toward newest
+			weightedVel += vel * weight
+			totalWeight += weight
+		end
+	end
+	if totalWeight == 0 then return Vector3.zero end
+	return weightedVel / totalWeight
+end
+
+-- Returns the acceleration estimate (studs/sec²) using the first and last velocity
+-- samples in the history window. Used for quadratic prediction.
+local function getPlayerAcceleration(player)
+	local hist = playerVelHistory[player]
+	if not hist or #hist < 3 then return Vector3.zero end
+	local function velAt(i)
+		local dt = hist[i].t - hist[i-1].t
+		if dt <= 0 then return Vector3.zero end
+		return (hist[i].pos - hist[i-1].pos) / dt
+	end
+	local vOld = velAt(2)
+	local vNew = velAt(#hist)
+	local tSpan = hist[#hist].t - hist[2].t
+	if tSpan <= 0 then return Vector3.zero end
+	return (vNew - vOld) / tSpan
+end
+
+-- Get the muzzle velocity for the currently equipped weapon.
+-- Falls back to a sane default (300 studs/s ≈ 300 m/s) if the config isn't found.
+local DEFAULT_MUZZLE_VELOCITY = 300
+local function getMuzzleVelocity()
+	local char = lp.Character
+	local tool = char and char:FindFirstChildOfClass("Tool")
+	if not (tool and wbWeaponConfig) then return DEFAULT_MUZZLE_VELOCITY end
+	local ok, cfg = pcall(function() return wbWeaponConfig:GetMuzzleConfig(tool.Name, 1) end)
+	if not ok or not cfg then return DEFAULT_MUZZLE_VELOCITY end
+	local bulletSettings = cfg.BulletSettings and cfg.BulletSettings[1]
+	if not bulletSettings then return DEFAULT_MUZZLE_VELOCITY end
+	-- field names vary by game; try common ones
+	return bulletSettings.MuzzleVelocity
+		or bulletSettings.InitialVelocity
+		or bulletSettings.Speed
+		or DEFAULT_MUZZLE_VELOCITY
+end
+
+-- Given the target's current position and velocity, iteratively solve for
+-- where the target will be when the bullet arrives (accounts for travel time).
+local function predictPosition(origin, targetPos, targetVel, targetAccel)
+	local muzzleVel = getMuzzleVelocity()
+	-- iterate: estimate travel time → move target → recalculate travel time
+	local predicted = targetPos
+	for _ = 1, 4 do
+		local dist = (predicted - origin).Magnitude
+		local travelTime = dist / muzzleVel
+		if predictionMethod == "Quadratic" then
+			predicted = targetPos
+				+ targetVel * travelTime * predictionStrength
+				+ targetAccel * (travelTime * travelTime * 0.5) * predictionStrength
+		else
+			predicted = targetPos + targetVel * travelTime * predictionStrength
+		end
+	end
+	return predicted
+end
+
+-- ═══════════ NO SPREAD ═══════════
+if wbWeaponSource and type(wbWeaponSource.toFireParams) == "function" then
+	patchTable(wbWeaponSource, "toFireParams", function(orig)
+		return function(...)
+			local fp = orig(...)
+			if noSpreadOn and type(fp) == "table" then
+				fp.Spread = 0
+				if type(fp.Weapon) == "table" then fp.Weapon.Spread = 0 end
+			end
+			return fp
+		end
+	end)
+end
+
+-- ═══════════ NO DROP ═══════════
+if wbTrajectory and type(wbTrajectory.Cast) == "function" then
+	patchTable(wbTrajectory, "Cast", function(orig)
+		return function(config)
+			if type(config) == "table" and noDropOn then
+				config.Gravity = 0
+			end
+			return orig(config)
+		end
+	end)
+end
+
+-- ═══════════ WALLBANG + TELEPORT ═══════════
+if wbShotCodec and type(wbShotCodec.encodeFire) == "function"
+	and type(wbShotCodec.decodeFire) == "function" then
+
+	patchTable(wbShotCodec, "encodeFire", function(origEncode)
+		return function(muzzle, bullet, origin, fireTime, pellets, sound)
+			if not (wallbangOn or teleportOn) then
+				return origEncode(muzzle, bullet, origin, fireTime, pellets, sound)
+			end
+
+			local targetPart, targetPlayer = pickTargetForShot()
+			if not targetPart then
+				return origEncode(muzzle, bullet, origin, fireTime, pellets, sound)
+			end
+
+			local char = lp.Character
+			local excludeInstances = char and { char } or {}
+
+			-- apply the same movement prediction used by Silent Aim, so a moving
+			-- target is wallbanged/teleported-to at the spot the bullet will
+			-- actually reach, not where it currently stands
+			local targetPos = targetPart.Position
+			if predictionOn and targetPlayer then
+				local vel   = getPlayerVelocity(targetPlayer)
+				local accel = predictionMethod == "Quadratic"
+					and getPlayerAcceleration(targetPlayer)
+					or Vector3.zero
+				targetPos = predictPosition(origin, targetPos, vel, accel)
+			end
+
+			local newOrigin = origin
+			local newPellets = {}
+
+			if teleportOn then
+				local back = (origin - targetPos)
+				if back.Magnitude < 0.001 then back = Vector3.new(0, 0, 1) end
+				local candidates = {
+					targetPos + back.Unit * tpBack,
+					targetPos + Vector3.new(0, -1, 0) * tpBack,
+					targetPos + Vector3.new(0, 1, 0) * tpBack,
+					targetPos + Vector3.new(1, 0, 0) * tpBack,
+					targetPos + Vector3.new(-1, 0, 0) * tpBack,
+				}
+				for _, candidate in ipairs(candidates) do
+					if canBulletReach(candidate, targetPos, excludeInstances) then
+						newOrigin = candidate
+						break
+					end
+				end
+				if newOrigin == origin then newOrigin = candidates[1] end
+			elseif wallbangOn then
+				newOrigin = findPiercingShot(origin, targetPos, excludeInstances)
+			end
+
+			local dir = (targetPos - newOrigin).Unit
+			for i, p in ipairs(pellets) do
+				newPellets[i] = { Direction = dir, Seed = p.Seed }
+			end
+
+			return origEncode(muzzle, bullet, newOrigin, fireTime, newPellets, sound)
+		end
+	end)
+	dbg("[ByteSense] encodeFire hooked (wallbang + teleport)")
+end
+
+-- ═══════════ RECOIL REVERSAL ═══════════
+if wbHipAim and type(wbHipAim.kick) == "function" then
+	patchTable(wbHipAim, "kick", function(orig)
+		return function(x, y)
+			if noRecoilOn then return end
+			if recoilRevOn then return orig(-x, -y) end
+			return orig(x, y)
+		end
+	end)
+end
+
+-- ═══════════ NO RECOIL (freeze) ═══════════
+if RecoilC and type(RecoilC.rNDvKCHx7N) == "function" then
+	patchTable(RecoilC, "rNDvKCHx7N", function(orig)
+		return function(...)
+			if noRecoilOn then return end
+			return orig(...)
+		end
+	end)
+end
+
+-- ═══════════ LIVE WEAPON INSTANCE CAPTURE ═══════════
+local liveWeapon = nil
+if wbWeaponClass and type(wbWeaponClass.startFiring) == "function" then
+	patchTable(wbWeaponClass, "startFiring", function(orig)
+		return function(self, ...)
+			liveWeapon = self
+			return orig(self, ...)
+		end
+	end)
+	patchTable(wbWeaponClass, "stopFiring", function(orig)
+		return function(self, ...)
+			liveWeapon = self
+			return orig(self, ...)
+		end
+	end)
+	patchTable(wbWeaponClass, "unequip", function(orig)
+		return function(self, ...)
+			if liveWeapon == self then liveWeapon = nil end
+			return orig(self, ...)
+		end
+	end)
+	if type(wbWeaponClass.equip) == "function" then
+		patchTable(wbWeaponClass, "equip", function(orig)
+			return function(self, ...)
+				liveWeapon = self
+				return orig(self, ...)
+			end
+		end)
+	end
+	dbg("[ByteSense] Weapon class hooked (live instance capture)")
+end
+
+local autoFireWeaponHolding = false
+local function autoFireStart()
+	if autoFireWeaponHolding then return end
+	autoFireWeaponHolding = true
+	if liveWeapon then
+		liveWeapon:startFiring()
+	else
+		mouse1press()
+	end
+end
+local function autoFireStop()
+	if not autoFireWeaponHolding then return end
+	autoFireWeaponHolding = false
+	if liveWeapon then
+		liveWeapon:stopFiring()
+	else
+		mouse1release()
+	end
+end
+
+-- ═══════════ SILENT AIM (ClientFire hook) ═══════════
+local ClientFire = require(lp.PlayerScripts:WaitForChild("BallisticsClient"):WaitForChild("ClientFire"))
+local originalDischarge = ClientFire.sLnpiWe6Dt
+
+ClientFire.sLnpiWe6Dt = function(tool, muzzleIndex, bulletIndex, origin, directions, options)
+	if aimOn then
+		local player
+		if autoFireAllMode then
+			local t = getVisibleTargets()
+			if #t > 0 then
+				autoFireQueueIndex = (autoFireQueueIndex % #t) + 1
+				player = t[autoFireQueueIndex]
+			end
+		else
+			player = Fov:GetClosestPlayer()
+		end
+		local c = player and player.Character
+		local part = c and c:FindFirstChild(hitPart == "Head" and "Head" or "HumanoidRootPart")
+		if part then
+			local targetPos = part.Position
+
+			-- apply prediction if enabled
+			if predictionOn then
+				local vel   = getPlayerVelocity(player)
+				local accel = predictionMethod == "Quadratic"
+					and getPlayerAcceleration(player)
+					or Vector3.zero
+				targetPos = predictPosition(origin, targetPos, vel, accel)
+			end
+
+			local aimDir = (targetPos - origin).Unit
+
+			-- apply curve deflection (increments phase each shot so the offset
+			-- rotates over successive shots, tracing a curve pattern toward target)
+			aimDir = applyBulletCurve(aimDir)
+			bulletCurvePhase = bulletCurvePhase + bulletCurveSpeed
+
+			directions = table.create(#directions, aimDir)
+		end
+	end
+	return originalDischarge(tool, muzzleIndex, bulletIndex, origin, directions, options)
+end
+
+-- ═══════════ LEGIT AIMBOT ═══════════
+local function getLegitTarget()
+	local cam = workspace.CurrentCamera
+	if not cam then return nil end
+	local ref = getReferencePoint()
+	local char = lp.Character
+	local head = char and char:FindFirstChild("Head")
+	if not head then return nil end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { char }
+
+	local best, bestScore = nil, legitFovRadius
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr ~= lp and (plr.Team == nil or plr.Team ~= lp.Team) then
+			local c = plr.Character
+			local h = c and c:FindFirstChildOfClass("Humanoid")
+			if h and h.Health > 0 then
+				local part = c:FindFirstChild(legitPart == "Hrp" and "HumanoidRootPart" or "Head")
+					or c:FindFirstChild("Head")
+					or c:FindFirstChild("HumanoidRootPart")
+				if part then
+					local sp, on = cam:WorldToViewportPoint(part.Position)
+					if on then
+						local d = (Vector2.new(sp.X, sp.Y) - ref).Magnitude
+						if d < bestScore then
+							local hit = workspace:Raycast(head.Position, part.Position - head.Position, params)
+							local blocked = hit and not hit.Instance:IsDescendantOf(c)
+							local score = d + (blocked and 1000 or 0)
+							if score < bestScore then bestScore = score; best = part end
+						end
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+RunService.RenderStepped:Connect(refreshFov)
+
+RunService:BindToRenderStep("ByteSenseLegitAim",
+	Enum.RenderPriority.Camera.Value + 2,
+	function(dt)
+		if not legitAimOn then return end
+		local active = legitUseHold and legitAimKeyHeld or legitAimToggle
+		if not active then return end
+		local part = getLegitTarget()
+		if not part then return end
+		local cam = workspace.CurrentCamera
+		if not cam then return end
+		local currentCF = cam.CFrame
+		local desiredCF = CFrame.new(currentCF.Position, part.Position)
+		local alpha = (1 - math.clamp(legitSmoothness, 0, 0.95)) * math.clamp(dt * 60, 0, 1)
+		cam.CFrame = currentCF:Lerp(desiredCF, alpha)
+	end
+)
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if processed then return end
+	if not legitUseHold and legitAimOn and input.KeyCode == Enum.KeyCode.C then
+		legitAimToggle = not legitAimToggle
+	end
+end)
+
+-- ═══════════ AUTO RELOAD ═══════════
+local reloadKeyHeld, lastReloadPress, reloadFailStreak, reloadCooldownUntil = false, 0, 0, 0
+local function isWeaponBusy()
+	local char = lp.Character
+	local cv = char and char:FindFirstChild("CharacterValues")
+	local action = cv and cv:FindFirstChild("WeaponAction")
+	return action and action.Value == true
+end
+
+local function getCurrentMagazine()
+	local muzzle = liveWeapon and liveWeapon.currentMuzzle
+	return muzzle and muzzle.magazine
+end
+
+local function hasAmmo()
+	local magazine = getCurrentMagazine()
+	if not magazine then return true end
+	local ok, empty = pcall(function() return magazine:isEmpty() end)
+	if not ok then return true end
+	return not empty
+end
+
+local function tryAutoReload(forced)
+	if not forced and not autoReloadOn then return end
+	if os.clock() < reloadCooldownUntil then return end
+
+	local magazine = getCurrentMagazine()
+	if not magazine then return end
+	local ok, empty = pcall(function() return magazine:isEmpty() end)
+	if not ok or not empty then reloadFailStreak = 0; return end
+
+	local okReserve, hasReserve = pcall(function() return magazine:hasReserve() end)
+	if okReserve and not hasReserve then
+		reloadFailStreak = 0
+		return
+	end
+
+	if isWeaponBusy() then reloadFailStreak = 0; return end
+	if reloadKeyHeld or (os.clock() - lastReloadPress) <= 0.5 then return end
+	reloadFailStreak += 1
+	if reloadFailStreak > 3 then reloadCooldownUntil = os.clock() + 3; reloadFailStreak = 0; return end
+	reloadKeyHeld = true
+	lastReloadPress = os.clock()
+	keypress(0x52)
+	task.delay(0.1, function() keyrelease(0x52); reloadKeyHeld = false end)
+end
+
+-- ═══════════ AUTO FIRE LOOP ═══════════
+-- NOTE: previously, once the locked target died or became unreachable, auto fire
+-- just sat idle forever until the user manually retoggled it — pickAutoFireLockTarget()
+-- was only ever called once, when the toggle was switched on. Fixed below: whenever
+-- there's no usable target, retry a re-pick on a short cooldown so it recovers on its
+-- own (e.g. after a kill) instead of going silent.
+local lastAutoFireRepickAt = 0
+local AUTO_FIRE_REPICK_INTERVAL = 0.5 -- seconds between re-pick attempts when idle
+
+local function isTargetStillUsable(target)
+	if not target or target.Parent == nil then return false end
+	local tc = target.Character
+	local th = tc and tc:FindFirstChildOfClass("Humanoid")
+	return th ~= nil and th.Health > 0
+end
+
+RunService.Heartbeat:Connect(function()
+	if autoReloadOn then tryAutoReload() end
+	if not autoFireOn then
+		autoFireStop()
+		AutoFireLine.Object.Visible = false
+		return
+	end
+	if not hasAmmo() then
+		autoFireStop()
+		tryAutoReload(true)
+		return
+	end
+
+	if not isTargetStillUsable(autoFireLockedTarget) then
+		autoFireLockedTarget = nil
+		local now = os.clock()
+		if now - lastAutoFireRepickAt >= AUTO_FIRE_REPICK_INTERVAL then
+			lastAutoFireRepickAt = now
+			autoFireLockedTarget = pickAutoFireLockTarget()
+		end
+	end
+
+	local target = autoFireLockedTarget
+	local canFire = false
+	local targetPart = nil
+	if target then
+		local c = lp.Character
+		local head = c and c:FindFirstChild("Head")
+		local tc = target.Character
+		local th = tc and tc:FindFirstChildOfClass("Humanoid")
+		local tp = tc and (tc:FindFirstChild("Head") or tc:FindFirstChild("HumanoidRootPart"))
+		if head and th and th.Health > 0 and tp then
+			local params = RaycastParams.new()
+			params.FilterType = Enum.RaycastFilterType.Exclude
+			params.FilterDescendantsInstances = { c }
+
+			-- same prediction Silent Aim uses: check reachability against where the
+			-- target will BE when the bullet arrives, not where it is right now
+			local targetPos = tp.Position
+			if predictionOn then
+				local vel   = getPlayerVelocity(target)
+				local accel = predictionMethod == "Quadratic"
+					and getPlayerAcceleration(target)
+					or Vector3.zero
+				targetPos = predictPosition(head.Position, targetPos, vel, accel)
+			end
+
+			canFire = canBulletReach(head.Position, targetPos, params.FilterDescendantsInstances)
+		end
+		if tc then
+			targetPart = tc:FindFirstChild(hitPart == "Head" and "Head" or "HumanoidRootPart")
+		end
+	end
+	if canFire then
+		autoFireStart()
+	else
+		autoFireStop()
+	end
+
+	if autoFireLineOn then
+		updateSnapLine(AutoFireLine, true, targetPart)
+	else
+		AutoFireLine.Object.Visible = false
+	end
+end)
+
+RunService.RenderStepped:Connect(function()
+	if not (aimOn and silentAimLineOn) then
+		SilentAimLine.Object.Visible = false
+		return
+	end
+	local player
+	if autoFireAllMode then
+		local t = getVisibleTargets()
+		if #t > 0 then player = t[(autoFireQueueIndex % #t) + 1] end
+	else
+		player = Fov:GetClosestPlayer()
+	end
+	local c = player and player.Character
+	local part = c and c:FindFirstChild(hitPart == "Head" and "Head" or "HumanoidRootPart")
+	updateSnapLine(SilentAimLine, true, part)
+end)
+
+-- ═══════════ VISIBILITY RAYCAST ═══════════
+local function isPlayerVisible(player)
+	local lc = lp.Character
+	local head = lc and lc:FindFirstChild("Head")
+	if not head then return false end
+	local c = player.Character
+	if not c then return false end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = { lc, c }
+	-- check head and hrp; if either is unobstructed, player counts as visible
+	for _, partName in ipairs({ "Head", "HumanoidRootPart" }) do
+		local part = c:FindFirstChild(partName)
+		if part then
+			local dir = part.Position - head.Position
+			local result = workspace:Raycast(head.Position, dir, params)
+			if not result then return true end
+		end
+	end
+	return false
+end
+
+-- ═══════════ SKELETON JOINTS ═══════════
+-- Standard R15 bone connections: { parent, child }
+local SKELETON_BONES = {
+	{ "Head",          "UpperTorso"      },
+	{ "UpperTorso",    "LowerTorso"      },
+	{ "LowerTorso",    "LeftUpperLeg"    },
+	{ "LowerTorso",    "RightUpperLeg"   },
+	{ "LeftUpperLeg",  "LeftLowerLeg"    },
+	{ "RightUpperLeg", "RightLowerLeg"   },
+	{ "LeftLowerLeg",  "LeftFoot"        },
+	{ "RightLowerLeg", "RightFoot"       },
+	{ "UpperTorso",    "LeftUpperArm"    },
+	{ "UpperTorso",    "RightUpperArm"   },
+	{ "LeftUpperArm",  "LeftLowerArm"    },
+	{ "RightUpperArm", "RightLowerArm"   },
+	{ "LeftLowerArm",  "LeftHand"        },
+	{ "RightLowerArm", "RightHand"       },
+}
+
+-- Drawing lines for skeleton, keyed by [player][boneIndex] rather than a flat
+-- index derived from the player's position in Players:GetPlayers(). That order
+-- isn't guaranteed stable frame-to-frame, so a flat "(playerIdx-1)*14 + boneIdx"
+-- index could briefly show a stale line from a different player right after
+-- someone joins or leaves. Keying by the player table itself avoids that.
+local skeletonLines = {} -- [player] = { [1..14] = Drawing Line }
+local function getSkeletonLine(player, boneIndex)
+	local lines = skeletonLines[player]
+	if not lines then
+		lines = {}
+		skeletonLines[player] = lines
+	end
+	if not lines[boneIndex] then
+		local line = Drawing.new("Line")
+		line.Visible = false
+		line.Thickness = 1
+		line.Color = Color3.fromRGB(255, 255, 255)
+		line.Transparency = 0.3
+		lines[boneIndex] = line
+	end
+	return lines[boneIndex]
+end
+local function hideSkeletonLines(player)
+	local lines = skeletonLines[player]
+	if not lines then return end
+	for _, line in ipairs(lines) do line.Visible = false end
+end
+local function removeSkeletonLines(player)
+	local lines = skeletonLines[player]
+	if not lines then return end
+	for _, line in ipairs(lines) do line:Remove() end
+	skeletonLines[player] = nil
+end
+
+-- ═══════════ ESP NAMES (TextLabel + custom font) ═══════════
+local function loadCustomFont(name, b64Url)
+	local HttpService = game:GetService("HttpService")
+	local ok, result = pcall(function()
+		local b64 = game:HttpGet(b64Url)
+		local decoded = base64decode(b64)
+		local ttfPath = "ByteSense_" .. name .. ".ttf"
+		writefile(ttfPath, decoded)
+
+		local familyData = {
+			name = name,
+			faces = {
+				{ name = name, weight = 400, style = "normal", assetId = getcustomasset(ttfPath) },
+			},
+		}
+		local fontPath = "ByteSense_" .. name .. ".font"
+		writefile(fontPath, HttpService:JSONEncode(familyData))
+		return Font.new(getcustomasset(fontPath))
+	end)
+	if ok and result then
+		return result
+	end
+	warn("[ByteSense] " .. name .. " font load failed, falling back to SourceSans:", result)
+	return Enum.Font.SourceSans
+end
+
+-- Lazily load fonts: previously BOTH Tahoma and Fortnite were fetched, base64-decoded,
+-- and written to disk on every single script run even though only one is ever used
+-- at a time. Now only the currently-selected font is fetched eagerly; switching the
+-- dropdown fetches (and caches) the other one on first use instead of up front.
+local FONT_URLS = { Tahoma = TAHOMA_B64_URL, Fortnite = FORTNITE_B64_URL }
+local NameFonts = {}
+local function getNameFont(name)
+	if NameFonts[name] then return NameFonts[name] end
+	local url = FONT_URLS[name]
+	if not url then return Enum.Font.SourceSans end
+	local font = loadCustomFont(name, url)
+	NameFonts[name] = font
+	return font
+end
+local TahomaFont = getNameFont(nameFontChoice)
+
+local EspGui = Instance.new("ScreenGui")
+EspGui.Name = "\0\0ByteSenseEspNames"
+EspGui.IgnoreGuiInset = true
+EspGui.ResetOnSpawn = false
+EspGui.DisplayOrder = 10
+local okProtect, protectedGui = pcall(function()
+	local hui = gethui and gethui()
+	return hui or game:GetService("CoreGui")
+end)
+EspGui.Parent = (okProtect and protectedGui) or game:GetService("CoreGui")
+
+local allNameEsps = {}
+
+local function makeNameEsp(properties)
+	local labels = {}
+	local connections = {}
+	properties.Font = properties.Font or TahomaFont
+	-- Visible/Hidden are independent colours now. VisibleColor defaults to whatever
+	-- Color was passed in (so the existing single colorpicker keeps working as the
+	-- "visible" colour); HiddenColor defaults to red so hidden players are obviously
+	-- distinct rather than just a grey dim.
+	properties.VisibleColor = properties.VisibleColor or properties.Color or Color3.new(1, 1, 1)
+	properties.HiddenColor  = properties.HiddenColor  or Color3.fromRGB(255, 60, 60)
+
+	local function setupPlayer(player)
+		if player == lp then return end
+		if labels[player] then return end
+		local label = Instance.new("TextLabel")
+		label.Name = "\0"
+		label.BackgroundTransparency = 1
+		label.Size = UDim2.fromOffset(160, 18)
+		label.AnchorPoint = Vector2.new(0.5, 1)
+		label.TextColor3 = properties.Color or Color3.new(1, 1, 1)
+		label.FontFace = properties.Font
+		label.TextSize = properties.TextSize or 14
+		label.TextStrokeTransparency = 0
+		label.TextStrokeColor3 = Color3.new(0, 0, 0)
+		label.Visible = false
+		label.Parent = EspGui
+		labels[player] = label
+	end
+
+	local function removePlayer(player)
+		local label = labels[player]
+		if label then
+			label:Destroy()
+			labels[player] = nil
+		end
+	end
+
+	for _, p in ipairs(Players:GetPlayers()) do setupPlayer(p) end
+	table.insert(connections, Players.PlayerAdded:Connect(setupPlayer))
+	table.insert(connections, Players.PlayerRemoving:Connect(removePlayer))
+
+	local renderConn = RunService.RenderStepped:Connect(function()
+		for player, label in pairs(labels) do
+			if not properties.Visible then label.Visible = false continue end
+
+			if properties.IgnoreTeammates
+				and player.Team ~= nil and player.Team == lp.Team
+			then label.Visible = false continue end
+
+			if properties.TeammatesOnly
+				and not (player.Team ~= nil and player.Team == lp.Team)
+			then label.Visible = false continue end
+
+			local character = player.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			if not humanoid or humanoid.Health <= 0 then label.Visible = false continue end
+
+			local head = character:FindFirstChild("Head") or character:FindFirstChild("HumanoidRootPart")
+			if not head then label.Visible = false continue end
+
+			-- visible check
+			local isVis = isPlayerVisible(player)
+			if properties.VisibleOnly and not isVis then label.Visible = false continue end
+
+			if properties.MaxDistance then
+				local root = character:FindFirstChild("HumanoidRootPart")
+				if root and (workspace.CurrentCamera.CFrame.Position - root.Position).Magnitude > properties.MaxDistance then
+					label.Visible = false continue
+				end
+			end
+
+			local pos, onScreen = workspace.CurrentCamera:WorldToViewportPoint(head.Position + Vector3.new(0, 1, 0))
+			if not onScreen then label.Visible = false continue end
+
+			-- distinct colour for visible vs. hidden (behind a wall)
+			label.TextColor3 = isVis and properties.VisibleColor or properties.HiddenColor
+
+			local nameStr = player.Name
+			if properties.ShowHealth and humanoid then
+				local hp = math.floor(humanoid.Health)
+				local maxHp = math.floor(humanoid.MaxHealth)
+				nameStr = nameStr .. "\n" .. hp .. "/" .. maxHp
+			end
+			label.Position = UDim2.fromOffset(pos.X, pos.Y)
+			label.Text = nameStr
+			label.Visible = true
+		end
+	end)
+	table.insert(connections, renderConn)
+
+	local espObject = {
+		UpdateVisible = function(self, state) properties.Visible = state end,
+		UpdateColor = function(self, color)
+			-- the main colorpicker drives the "visible" colour
+			properties.Color = color
+			properties.VisibleColor = color
+		end,
+		UpdateHiddenColor = function(self, color)
+			properties.HiddenColor = color
+		end,
+		UpdateFont = function(self, font)
+			properties.Font = font
+			for _, label in pairs(labels) do label.FontFace = font end
+		end,
+		UpdateMaxDistance = function(self, dist) properties.MaxDistance = dist end,
+		UpdateTextSize = function(self, size)
+			properties.TextSize = size
+			for _, label in pairs(labels) do label.TextSize = size end
+		end,
+		UpdateTeamCheck = function(self, state)
+			properties.IgnoreTeammates = state
+		end,
+		UpdateVisibleOnly = function(self, state)
+			properties.VisibleOnly = state
+		end,
+		UpdateShowHealth = function(self, state)
+			properties.ShowHealth = state
+		end,
+		Remove = function(self)
+			for _, conn in ipairs(connections) do conn:Disconnect() end
+			for _, label in pairs(labels) do label:Destroy() end
+			labels = {}
+		end,
+	}
+	table.insert(allNameEsps, espObject)
+	return espObject
+end
+
+-- ═══════════ GUI ═══════════
+local Window = Library:Window({ Name = "ByteSense" })
+
+local function Log(text) end
+
+--==================== MAIN TAB ====================--
+local MainPage = Window:Page({ Name = "Main" })
+
+-- ---- Legit section ----
+local LegitSection = MainPage:Section({ Name = "Legit Aimbot", Side = 1 })
+
+local LegitAimToggle = LegitSection:Toggle({
+	Name = "Aimbot", Flag = "LegitAim2Lua", Default = false,
+	Callback = function(v) legitAimOn = v; if not v then legitAimToggle = false end end,
+})
+LegitAimToggle:Keybind({
+	Name = "aim key", Flag = "LegitAim2LuaKey", Default = Enum.KeyCode.C, Mode = "Hold",
+	Callback = function(v) legitAimKeyHeld = v end,
+})
+LegitSection:Toggle({
+	Name = "Hold Mode (off = toggle)", Flag = "LegitAimHoldMode", Default = true,
+	Callback = function(v) legitUseHold = v end,
+})
+LegitSection:Dropdown({
+	Name = "Hit Part", Flag = "LegitAimHitPart", Items = { "Head", "Hrp" }, Default = "Head",
+	Callback = function(v) legitPart = v end,
+})
+LegitSection:Slider({
+	Name = "Aim Radius", Flag = "LegitAimFov", Min = 20, Max = 400, Default = 120, Decimals = 0,
+	Callback = function(v) legitFovRadius = v end,
+})
+LegitSection:Slider({
+	Name = "Smoothness", Flag = "LegitAimSmooth", Min = 0, Max = 0.95, Default = 0.25, Decimals = 0.01,
+	Callback = function(v) legitSmoothness = v end,
+})
+
+-- ---- Silent aim section ----
+local AimSection = MainPage:Section({ Name = "Silent Aim", Side = 2 })
+
+local AimToggle = AimSection:Toggle({
+	Name = "Silent Aim", Flag = "Aim2Lua", Default = false,
+	Callback = function(v) aimOn = v; refreshFov() end,
+})
+AimSection:Dropdown({
+	Name = "Hit Part", Flag = "Aim2HitPart", Items = { "Head", "Hrp" }, Default = "Head",
+	Callback = function(v) hitPart = v end,
+})
+AimSection:Toggle({
+	Name = "Wall Check", Flag = "Aim2WallCheck", Default = false,
+	Callback = function(v) Fov:UpdateWallCheck(v) end,
+})
+-- ── Prediction ──
+local PredToggle = AimSection:Toggle({
+	Name = "Prediction", Flag = "Aim2Prediction", Default = false,
+	Callback = function(v) predictionOn = v end,
+})
+local PredPopup = PredToggle:Popup()
+PredPopup:Dropdown({
+	Name = "Method", Flag = "Aim2PredMethod",
+	Items = { "Linear", "Quadratic" }, Default = "Linear",
+	Callback = function(v) predictionMethod = v end,
+})
+PredPopup:Slider({
+	Name = "Strength", Flag = "Aim2PredStrength",
+	Min = 0, Max = 2, Default = 1, Decimals = 0.05,
+	Callback = function(v) predictionStrength = v end,
+})
+PredPopup:Slider({
+	Name = "Sample Window", Flag = "Aim2PredWindow",
+	Min = 2, Max = 20, Default = 6, Decimals = 0,
+	Callback = function(v) PREDICTION_WINDOW = v end,
+})
+
+local AimLineToggle = AimSection:Toggle({
+	Name = "Line", Flag = "Aim2Line", Default = false,
+	Callback = function(v) silentAimLineOn = v end,
+})
+AimLineToggle:Colorpicker({
+	Flag = "Aim2LineColor", Default = Color3.fromRGB(255, 255, 255),
+	Callback = function(c) SilentAimLine:UpdateColor(c) end,
+})
+AimLineToggle:Colorpicker({
+	Flag = "Aim2LineOutlineColor", Default = Color3.fromRGB(0, 0, 0),
+	Callback = function(c) SilentAimLine:UpdateOutlineColor(c) end,
+})
+
+-- ── Bullet Curve ──
+-- Works by deflecting each shot's direction by a rotating perpendicular offset
+-- so successive shots spiral/arc toward the target.  Pairs best with Silent Aim
+-- and a low Strength (0.05-0.15) so shots still land on target.
+local CurveSection = MainPage:Section({ Name = "Bullet Curve", Side = 2 })
+
+local CurveToggle = CurveSection:Toggle({
+	Name = "Enabled", Flag = "Curve2Enabled", Default = false,
+	Callback = function(v) bulletCurveOn = v end,
+})
+
+CurveSection:Dropdown({
+	Name = "Shape", Flag = "Curve2Shape",
+	Items = { "Spin", "Arc", "Spiral" },
+	Default = "Spin",
+	Callback = function(v)
+		bulletCurveShape = v
+		bulletCurvePhase = 0   -- reset phase when shape changes so it starts cleanly
+	end,
+})
+
+local CurvePopup = CurveToggle:Popup()
+
+CurvePopup:Slider({
+	Name = "Strength", Flag = "Curve2Strength",
+	Min = 0, Max = 0.5, Default = 0.08, Decimals = 0.01,
+	Callback = function(v) bulletCurveStrength = v end,
+})
+
+CurvePopup:Slider({
+	Name = "Speed", Flag = "Curve2Speed",
+	Min = 0.1, Max = 6, Default = 1.5, Decimals = 0.1,
+	Callback = function(v) bulletCurveSpeed = v end,
+})
+
+local FovSection = MainPage:Section({ Name = "Field of View", Side = 1 })
+
+local FovEnabledToggle = FovSection:Toggle({
+	Name = "Enabled", Flag = "Fov2Enabled", Default = true,
+	Callback = function(v) fovEnabled = v end,
+})
+
+-- Colorpicker is a sub-element of a Toggle in this UI library, not of a Section,
+-- so these hang off the "Enabled" toggle instead of being called on the section directly.
+FovEnabledToggle:Colorpicker({
+	Flag = "Fov2Color", Default = Color3.fromRGB(255, 255, 255),
+	Callback = function(c) Fov:UpdateColor(c) end,
+})
+FovEnabledToggle:Colorpicker({
+	Flag = "Fov2OutlineColor", Default = Color3.fromRGB(0, 0, 0),
+	Callback = function(c) Fov:UpdateOutlineColor(c) end,
+})
+
+local FovGradientToggle = FovSection:Toggle({
+	Name = "Gradient", Flag = "Fov2Gradient", Default = false,
+	Callback = function(v) Fov:UpdateGradient(v) end,
+})
+FovGradientToggle:Colorpicker({
+	Flag = "Fov2GradientColor1", Default = Color3.fromRGB(255, 0, 0),
+	Callback = function(c) Fov:UpdateGradientColor(1, c) end,
+})
+FovGradientToggle:Colorpicker({
+	Flag = "Fov2GradientColor2", Default = Color3.fromRGB(0, 255, 0),
+	Callback = function(c) Fov:UpdateGradientColor(2, c) end,
+})
+FovGradientToggle:Colorpicker({
+	Flag = "Fov2GradientColor3", Default = Color3.fromRGB(0, 0, 255),
+	Callback = function(c) Fov:UpdateGradientColor(3, c) end,
+})
+FovGradientToggle:Popup():Slider({
+	Name = "Gradient Speed", Flag = "Fov2GradientSpeed", Min = 1, Max = 500, Default = 90, Decimals = 0,
+	Callback = function(v) Fov:UpdateGradientSpeed(v) end,
+})
+
+--==================== RAGE TAB ====================--
+local RagePage = Window:Page({ Name = "Rage" })
+
+local CombatSection = RagePage:Section({ Name = "Combat", Side = 1 })
+CombatSection:Toggle({
+	Name = "No Recoil (Freeze)", Flag = "NoRecoil2Lua", Default = false,
+	Callback = function(v) noRecoilOn = v end,
+})
+CombatSection:Toggle({
+	Name = "Recoil Reversal", Flag = "RecoilReversal2Lua", Default = false,
+	Callback = function(v) recoilRevOn = v end,
+})
+CombatSection:Toggle({
+	Name = "No Spread", Flag = "NoSpread2Lua", Default = false,
+	Callback = function(v) noSpreadOn = v end,
+})
+
+local BallisticsSection = RagePage:Section({ Name = "Ballistics", Side = 1 })
+BallisticsSection:Toggle({
+	Name = "No Bullet Drop", Flag = "NoDrop2Lua", Default = false,
+	Callback = function(v) noDropOn = v end,
+})
+local WallbangToggle = BallisticsSection:Toggle({
+	Name = "Wallbang (Server-Valid)", Flag = "Wallbang2Lua", Default = false,
+	Callback = function(v) wallbangOn = v end,
+})
+BallisticsSection:Toggle({
+	Name = "Bullet Teleport (Server-Valid)", Flag = "Teleport2Lua", Default = false,
+	Callback = function(v) teleportOn = v end,
+})
+WallbangToggle:Popup():Slider({
+	Name = "Teleport Spawn Offset", Flag = "TeleportBack", Min = 2, Max = 20, Default = 6, Decimals = 0,
+	Callback = function(v) tpBack = v end,
+})
+
+local AutoFireSection = RagePage:Section({ Name = "Auto Fire", Side = 2 })
+
+local function setAutoFireOn(v)
+	autoFireOn = v
+	if v then
+		autoFireLockedTarget = pickAutoFireLockTarget()
+	else
+		autoFireLockedTarget = nil
+	end
+end
+
+local AutoFireToggle = AutoFireSection:Toggle({
+	Name = "Auto Fire", Flag = "AutoFire2Lua", Default = false,
+	Callback = function(v) setAutoFireOn(v) end,
+})
+AutoFireToggle:Keybind({
+	Name = "auto fire key", Flag = "AutoFire2LuaKey", Default = Enum.KeyCode.Unknown, Mode = "Toggle",
+	Callback = function(v)
+		setAutoFireOn(v)
+		AutoFireToggle:Set(v)
+	end,
+})
+AutoFireSection:Toggle({
+	Name = "All (Queue Targets)", Flag = "AutoFireAllMode", Default = false,
+	Callback = function(v) autoFireAllMode = v end,
+})
+AutoFireSection:Toggle({
+	Name = "Auto Reload", Flag = "AutoReload2Lua", Default = false,
+	Callback = function(v) autoReloadOn = v end,
+})
+AutoFireSection:Toggle({
+	Name = "Disable After Death", Flag = "AutoFireDisableAfterDeath", Default = false,
+	Callback = function(v) disableAfterDeath = v end,
+})
+local AutoFireLineToggle = AutoFireSection:Toggle({
+	Name = "Line", Flag = "AutoFire2Line", Default = false,
+	Callback = function(v) autoFireLineOn = v end,
+})
+AutoFireLineToggle:Colorpicker({
+	Flag = "AutoFire2LineColor", Default = Color3.fromRGB(255, 255, 255),
+	Callback = function(c) AutoFireLine:UpdateColor(c) end,
+})
+AutoFireLineToggle:Colorpicker({
+	Flag = "AutoFire2LineOutlineColor", Default = Color3.fromRGB(0, 0, 0),
+	Callback = function(c) AutoFireLine:UpdateOutlineColor(c) end,
+})
+
+lp:GetAttributeChangedSignal("Kills"):Connect(function()
+	local kills = lp:GetAttribute("Kills") or 0
+	if kills > lastKillCount and autoFireOn and disableAfterDeath then
+		setAutoFireOn(false)
+		AutoFireToggle:Set(false)
+		Library:Notification({ Name = "Auto fire disabled", Time = 3 })
+	end
+	lastKillCount = kills
+end)
+
+--==================== PLAYERS TAB ====================--
+local PlayersPage = Window:Page({ Name = "Players" })
+
+PlayerPriorityList = Library:PlayerList({
+	Name = "Players",
+	Flag = "ByteSensePlayerPriorities",
+	Priorities = { "Neutral", "Enemy", "Ignored" },
+	DefaultPriority = "Neutral",
+})
+
+local SettingsSection = PlayersPage:Section({ Name = "Settings", Side = 2 })
+
+-- ─── ESP OBJECTS ──────────────────────────────────────────────────────────────
+-- FIX: Box now starts Visible=true (matching Default=true toggle below)
+-- FIX: HealthBar now starts Visible=true (matching Default=true toggle below)
+-- FIX: HealthBar Offset raised to 6 so the bar sits beside the box, not on its edge
+-- FIX: HealthBar GradientColors set to proper red→yellow→green gradient (not flat white)
+-- FIX: Chams (Highlight) starts Enabled=false matching Default=false toggle below
+-- All three pass VisibilityFn = isPlayerVisible so the library's own VisibleOnly/
+-- HiddenOnly filtering and (for Box/Highlight) UseHiddenColor dual-colour support
+-- work. UseHiddenColor swaps the fill to HiddenColor when the player is behind a
+-- wall instead of just leaving it the same colour as when visible.
+local Box = DrawingLib:MakeBox("all", {
+	Visible = true, Preview = false, IgnoreTeammates = true,
+	Gradient = false, Color = Color3.fromRGB(0, 255, 110),
+	GradientColors = { Color3.fromRGB(255, 255, 255), Color3.fromRGB(98, 189, 245) },
+	VisibilityFn = isPlayerVisible,
+	UseHiddenColor = true,
+	HiddenColor = Color3.fromRGB(255, 60, 60),
+})
+local Name = makeNameEsp({
+	Visible = true, IgnoreTeammates = true,
+	Color = Color3.fromRGB(0, 255, 110),
+	HiddenColor = Color3.fromRGB(255, 60, 60),
+})
+local HealthBar = DrawingLib:MakeHealthBar("all", {
+	Visible = true,         -- FIX: was false (mismatched with Default=true toggle)
+	Preview = false,
+	IgnoreTeammates = true,
+	Offset = 6,             -- FIX: was 0 (bar was drawn on top of the box edge)
+	BarWidth = 4,
+	VisibilityFn = isPlayerVisible, -- lets the Visible-Check toggle hide it too
+	-- FIX: proper gradient so low health = red, full health = green
+	GradientColors = {
+		Color3.fromRGB(255, 0,   0),
+		Color3.fromRGB(255, 200, 0),
+		Color3.fromRGB(0,   255, 0),
+	},
+})
+local Highlight = DrawingLib:MakeHighlight("all", {
+	Enabled = false, IgnoreTeammates = true,
+	FillTransparency = 0,
+	OutlineTransparency = 0,
+	-- Default colour now matches the rest of the ESP's green-visible/red-hidden
+	-- scheme (was a fixed pink regardless of wall state).
+	FillColor = Color3.fromRGB(0, 255, 110),
+	OutlineColor = Color3.new(0, 0, 0),
+	VisibilityFn = isPlayerVisible,
+	UseHiddenColor = true,
+	HiddenColor = Color3.fromRGB(255, 60, 60),
+	HiddenOutlineColor = Color3.new(0, 0, 0),
+	DepthMode = Enum.HighlightDepthMode.AlwaysOnTop, -- classic chams: visible through walls
+})
+
+-- ─── TRACER / HEAD DOT / SKELETON / DISTANCE (custom per-frame) ─────────────
+local espVisibleOnly   = false   -- shared visible-only gate for all ESP
+local espTracerEnabled = false
+local espTracerVisibleColor = Color3.fromRGB(0, 255, 110)  -- shown when line-of-sight is clear
+local espTracerHiddenColor  = Color3.fromRGB(255, 60, 60)  -- shown when target is behind a wall
+local espTracerOutline      = Color3.fromRGB(0, 0, 0)
+local espTracerOrigin       = "Bottom" -- "Bottom" | "Centre" | "Mouse"
+
+local espHeadDotEnabled = false
+local espHeadDotVisibleColor = Color3.fromRGB(0, 255, 110)
+local espHeadDotHiddenColor  = Color3.fromRGB(255, 60, 60)
+local espHeadDotOutline      = Color3.fromRGB(0, 0, 0)
+local espHeadDotRadius       = 4
+
+local espSkeletonEnabled = false
+local espSkeletonHiddenColor  = Color3.fromRGB(255, 60, 60)   -- behind a wall
+local espSkeletonVisColor     = Color3.fromRGB(0, 255, 110)   -- clear line of sight
+
+local espDistEnabled = false
+local espDistColor   = Color3.fromRGB(200, 200, 200)
+
+-- Tracer/head-dot drawing objects per player. Each has a matching "outline"
+-- object drawn first (behind, thicker/larger, in the outline colour) so the
+-- main shape pops against any background — the same two-layer trick the
+-- DrawingLib wrapper uses for boxes/lines, done manually here since these
+-- are raw Drawing objects.
+local tracerLines    = {}  -- [player] = Drawing Line (foreground)
+local tracerOutlines = {}  -- [player] = Drawing Line (background, thicker)
+local headDots        = {}  -- [player] = Drawing Circle (foreground)
+local headDotOutlines = {}  -- [player] = Drawing Circle (background, larger ring)
+local distLabels   = {}  -- [player] = Drawing Text
+
+local function getTracerFrom()
+	local vp = workspace.CurrentCamera.ViewportSize
+	if espTracerOrigin == "Centre" then
+		return Vector2.new(vp.X / 2, vp.Y / 2)
+	elseif espTracerOrigin == "Mouse" then
+		local ms = UserInputService:GetMouseLocation()
+		return ms
+	else -- Bottom
+		return Vector2.new(vp.X / 2, vp.Y)
+	end
+end
+
+local function espShouldSkip(player)
+	if player == lp then return true end
+	if espIgnoreTeammates and player.Team ~= nil and player.Team == lp.Team then return true end
+	local c = player.Character
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	if not h or h.Health <= 0 then return true end
+	return false
+end
+
+Players.PlayerRemoving:Connect(function(p)
+	if tracerLines[p]    then tracerLines[p]:Remove();    tracerLines[p]    = nil end
+	if tracerOutlines[p] then tracerOutlines[p]:Remove(); tracerOutlines[p] = nil end
+	if headDots[p]        then headDots[p]:Remove();        headDots[p]        = nil end
+	if headDotOutlines[p] then headDotOutlines[p]:Remove(); headDotOutlines[p] = nil end
+	if distLabels[p]   then distLabels[p]:Remove();   distLabels[p]   = nil end
+	removeSkeletonLines(p)
+end)
+
+-- per-frame loop for custom ESP elements
+local function hidePlayerCustomEsp(player)
+	if tracerLines[player]    then tracerLines[player].Visible    = false end
+	if tracerOutlines[player] then tracerOutlines[player].Visible = false end
+	if headDots[player]        then headDots[player].Visible        = false end
+	if headDotOutlines[player] then headDotOutlines[player].Visible = false end
+	if distLabels[player]  then distLabels[player].Visible  = false end
+end
+
+local function renderPlayerCustomEsp(cam, camPos, player, isVis)
+	local c = player.Character
+	local root = c and c:FindFirstChild("HumanoidRootPart")
+	local head = c and c:FindFirstChild("Head")
+	if not root then hidePlayerCustomEsp(player) return end
+
+	local rootSP, rootOn = cam:WorldToViewportPoint(root.Position)
+
+	-- ── TRACER ──
+	if espTracerEnabled then
+		if not tracerOutlines[player] then
+			local outline = Drawing.new("Line")
+			outline.Thickness = 3.5   -- wider than the main line so it peeks out as a border
+			outline.Transparency = 0.8
+			outline.ZIndex = 1
+			tracerOutlines[player] = outline
+		end
+		if not tracerLines[player] then
+			local line = Drawing.new("Line")
+			line.Thickness = 1.5
+			line.Transparency = 0.8
+			line.ZIndex = 2 -- draw on top of the outline
+			tracerLines[player] = line
+		end
+		local line, outline = tracerLines[player], tracerOutlines[player]
+		if rootOn then
+			local from, to = getTracerFrom(), Vector2.new(rootSP.X, rootSP.Y)
+			local color = isVis and espTracerVisibleColor or espTracerHiddenColor
+
+			outline.From, outline.To = from, to
+			outline.Color = espTracerOutline
+			outline.Visible = true
+
+			line.From, line.To = from, to
+			line.Color = color
+			line.Visible = true
+		else
+			line.Visible = false
+			outline.Visible = false
+		end
+	else
+		if tracerLines[player]    then tracerLines[player].Visible    = false end
+		if tracerOutlines[player] then tracerOutlines[player].Visible = false end
+	end
+
+	-- ── HEAD DOT ──
+	if espHeadDotEnabled and head then
+		if not headDotOutlines[player] then
+			local ring = Drawing.new("Circle")
+			ring.Filled   = true
+			ring.NumSides = 32
+			ring.ZIndex   = 1
+			headDotOutlines[player] = ring
+		end
+		if not headDots[player] then
+			local dot = Drawing.new("Circle")
+			dot.Filled   = true
+			dot.NumSides = 32
+			dot.ZIndex   = 2
+			headDots[player] = dot
+		end
+		local dot, ring = headDots[player], headDotOutlines[player]
+		local headSP, headOn = cam:WorldToViewportPoint(head.Position)
+		if headOn then
+			local pos = Vector2.new(headSP.X, headSP.Y)
+			local color = isVis and espHeadDotVisibleColor or espHeadDotHiddenColor
+
+			ring.Position = pos
+			ring.Radius   = espHeadDotRadius + 1.5 -- slightly larger, peeks out as a border
+			ring.Color    = espHeadDotOutline
+			ring.Visible  = true
+
+			dot.Position = pos
+			dot.Radius   = espHeadDotRadius
+			dot.Color    = color
+			dot.Visible  = true
+		else
+			dot.Visible = false
+			ring.Visible = false
+		end
+	else
+		if headDots[player]        then headDots[player].Visible        = false end
+		if headDotOutlines[player] then headDotOutlines[player].Visible = false end
+	end
+
+	-- ── DISTANCE ──
+	if espDistEnabled then
+		if not distLabels[player] then
+			local txt = Drawing.new("Text")
+			txt.Size         = 13
+			txt.Center       = true
+			txt.Outline      = true
+			txt.OutlineColor = Color3.new(0, 0, 0)
+			txt.Font         = Drawing.Fonts.UI
+			distLabels[player] = txt
+		end
+		local txt = distLabels[player]
+		local dist = math.floor((camPos - root.Position).Magnitude)
+		local aboveSP, aboveOn = cam:WorldToViewportPoint(root.Position + Vector3.new(0, 3.5, 0))
+		if aboveOn then
+			txt.Position = Vector2.new(aboveSP.X, aboveSP.Y - 2)
+			txt.Text     = dist .. "m"
+			txt.Color    = espDistColor
+			txt.Visible  = true
+		else
+			txt.Visible = false
+		end
+	elseif distLabels[player] then
+		distLabels[player].Visible = false
+	end
+end
+
+local function renderSkeletonForPlayer(cam, player, isVis)
+	local pc = player.Character
+	for i, bone in ipairs(SKELETON_BONES) do
+		local line = getSkeletonLine(player, i)
+		local partA = pc and pc:FindFirstChild(bone[1])
+		local partB = pc and pc:FindFirstChild(bone[2])
+		if not partA or not partB then line.Visible = false continue end
+		local spA, onA = cam:WorldToViewportPoint(partA.Position)
+		local spB, onB = cam:WorldToViewportPoint(partB.Position)
+		if onA and onB then
+			line.From    = Vector2.new(spA.X, spA.Y)
+			line.To      = Vector2.new(spB.X, spB.Y)
+			line.Color   = isVis and espSkeletonVisColor or espSkeletonHiddenColor
+			line.Visible = true
+		else
+			line.Visible = false
+		end
+	end
+end
+
+RunService.RenderStepped:Connect(function()
+	local cam    = workspace.CurrentCamera
+	local camPos = cam.CFrame.Position
+	local players = Players:GetPlayers()
+
+	for _, player in ipairs(players) do
+		local skip  = espShouldSkip(player)
+		local isVis = not skip and isPlayerVisible(player)
+		local hide  = skip or (espVisibleOnly and not isVis)
+
+		if hide then
+			hidePlayerCustomEsp(player)
+		else
+			renderPlayerCustomEsp(cam, camPos, player, isVis)
+		end
+
+		if espSkeletonEnabled then
+			if hide then
+				hideSkeletonLines(player)
+			else
+				renderSkeletonForPlayer(cam, player, isVis)
+			end
+		else
+			hideSkeletonLines(player)
+		end
+	end
+end)
+
+-- Helper: propagate the ignore-teammates setting to all ESP objects at once
+local function setEspIgnoreTeammates(state)
+	espIgnoreTeammates = state
+	Box:UpdateTeamCheck(state)
+	Name:UpdateTeamCheck(state)
+	HealthBar:UpdateTeamCheck(state)
+	Highlight:UpdateTeamCheck(state)
+	Fov:UpdateTeamCheck(state)
+end
+
+-- Helper: set visible-only gate. Now that Box/HealthBar/Highlight all have
+-- VisibilityFn wired (set to isPlayerVisible above), their own UpdateVisibleOnly
+-- actually does something — previously this only reached the Name ESP and the
+-- custom tracer/dot/skeleton elements (which read espVisibleOnly directly).
+local function setEspVisibleOnly(state)
+	espVisibleOnly = state
+	Name:UpdateVisibleOnly(state)
+	Box:UpdateVisibleOnly(state)
+	HealthBar:UpdateVisibleOnly(state)
+	Highlight:UpdateVisibleOnly(state)
+	-- custom tracer/dot/skeleton elements read espVisibleOnly directly each frame
+end
+
+SettingsSection:Slider({
+	Name = "Render Distance", Flag = "Players2RenderDistance", Min = 0, Max = 10000, Default = 10000, Decimals = 0,
+	Callback = function(v)
+		renderDistance = v
+		Box:UpdateMaxDistance(v)
+		Name:UpdateMaxDistance(v)
+		HealthBar:UpdateMaxDistance(v)
+		Highlight:UpdateMaxDistance(v)
+	end,
+})
+-- FIX: added Ignore Teammates toggle so the player can control it in-game
+SettingsSection:Toggle({
+	Name = "Ignore Teammates", Flag = "Players2IgnoreTeammates", Default = true,
+	Callback = function(v) setEspIgnoreTeammates(v) end,
+})
+SettingsSection:Toggle({
+	Name = "Debug Console Logs", Flag = "Players2Debug", Default = false,
+	Callback = function(v) DEBUG_MODE = v end,
+})
+SettingsSection:Dropdown({
+	Name = "Font", Flag = "Players2Font", Items = { "Tahoma", "Fortnite" }, Default = "Tahoma",
+	Callback = function(v)
+		nameFontChoice = v
+		local font = getNameFont(v) -- fetches + caches on first use
+		for _, esp in ipairs(allNameEsps) do esp:UpdateFont(font) end
+	end,
+})
+SettingsSection:Slider({
+	Name = "Name Size", Flag = "Players2NameSize", Min = 8, Max = 30, Default = 14, Decimals = 0,
+	Callback = function(v)
+		for _, esp in ipairs(allNameEsps) do esp:UpdateTextSize(v) end
+	end,
+})
+
+local EspSection = PlayersPage:Section({ Name = "Extrasensory Perception", Side = 1 })
+
+-- ── Visible-only gate (applies to all ESP) ──
+-- Colour-coding (green = visible, red = behind a wall) is ALWAYS on for every ESP
+-- element below, regardless of this toggle. This toggle only controls whether a
+-- hidden player disappears completely (on) or stays visible but red (off, default).
+EspSection:Toggle({
+	Name = "Hide When Behind Wall", Flag = "esp_visible_only", Default = false,
+	Callback = function(v) setEspVisibleOnly(v) end,
+})
+
+-- ── Box ──
+local BoxToggle = EspSection:Toggle({
+	Name = "Box", Flag = "esp_box", Default = true,
+	Callback = function(v) Box:UpdateVisible(v) end,
+})
+BoxToggle:Colorpicker({
+	Flag = "esp_box_color", Default = Color3.fromRGB(0, 255, 110),
+	Callback = function(c) Box:UpdateColor(c) end,
+})
+BoxToggle:Colorpicker({
+	Flag = "esp_box_hidden_color", Default = Color3.fromRGB(255, 60, 60),
+	Callback = function(c) Box:UpdateHiddenColor(c) end,
+})
+BoxToggle:Colorpicker({
+	Flag = "esp_box_outline_color", Default = Color3.fromRGB(0, 0, 0),
+	Callback = function(c) Box:UpdateOutlineColor(c) end,
+})
+-- Style and Thickness use Popup sliders (Dropdown inside Popup unsupported by vitality)
+BoxToggle:Popup():Slider({
+	Name = "Thickness", Flag = "esp_box_thickness", Min = 1, Max = 4, Default = 1, Decimals = 0,
+	Callback = function(v) Box:UpdateThickness(v) end,
+})
+
+-- ── Name ──
+local NameToggle = EspSection:Toggle({
+	Name = "Name", Flag = "esp_name", Default = true,
+	Callback = function(v) Name:UpdateVisible(v) end,
+})
+NameToggle:Colorpicker({
+	Flag = "esp_name_color", Default = Color3.fromRGB(255, 255, 255),
+	Callback = function(c) Name:UpdateColor(c) end,
+})
+NameToggle:Colorpicker({
+	Flag = "esp_name_hidden_color", Default = Color3.fromRGB(255, 60, 60),
+	Callback = function(c) Name:UpdateHiddenColor(c) end,
+})
+-- Show HP as a sibling sub-toggle (Popup():Toggle not supported by vitality)
+EspSection:Toggle({
+	Name = "  ↳ Show HP in name", Flag = "esp_name_health", Default = false,
+	Callback = function(v) Name:UpdateShowHealth(v) end,
+})
+
+-- ── Health Bar ──
+local HealthToggle = EspSection:Toggle({
+	Name = "Health Bar", Flag = "esp_health", Default = true,
+	Callback = function(v) HealthBar:UpdateVisible(v) end,
+})
+HealthToggle:Colorpicker({
+	Flag = "esp_health_high_color", Default = Color3.fromRGB(0, 255, 0),
+	Callback = function(c)
+		HealthBar:UpdateGradientColor(3, c)
+	end,
+})
+-- IMPORTANT: call :Popup() once and reuse the returned panel for every control
+-- that belongs to it. Calling :Popup() again creates a second flyout anchored
+-- at the same toggle, which overlaps the first and the rows below it.
+local HealthPopup = HealthToggle:Popup()
+HealthPopup:Slider({
+	Name = "Width", Flag = "esp_health_width", Min = 1, Max = 10, Default = 4, Decimals = 0,
+	Callback = function(v) HealthBar:UpdateBarWidth(v) end,
+})
+HealthPopup:Slider({
+	Name = "Offset", Flag = "esp_health_offset", Min = 2, Max = 20, Default = 6, Decimals = 0,
+	Callback = function(v) HealthBar:UpdateOffset(v) end,
+})
+
+-- ── Tracers ──
+local TracerToggle = EspSection:Toggle({
+	Name = "Tracers", Flag = "esp_tracers", Default = false,
+	Callback = function(v) espTracerEnabled = v end,
+})
+TracerToggle:Colorpicker({
+	Flag = "esp_tracer_visible_color", Default = Color3.fromRGB(0, 255, 110),
+	Callback = function(c) espTracerVisibleColor = c end,
+})
+TracerToggle:Colorpicker({
+	Flag = "esp_tracer_hidden_color", Default = Color3.fromRGB(255, 60, 60),
+	Callback = function(c) espTracerHiddenColor = c end,
+})
+TracerToggle:Colorpicker({
+	Flag = "esp_tracer_outline_color", Default = Color3.fromRGB(0, 0, 0),
+	Callback = function(c) espTracerOutline = c end,
+})
+TracerToggle:Popup():Dropdown({
+	Name = "Origin", Flag = "esp_tracer_origin", Items = { "Bottom", "Centre", "Mouse" }, Default = "Bottom",
+	Callback = function(v) espTracerOrigin = v end,
+})
+
+-- ── Head Dot ──
+local HeadDotToggle = EspSection:Toggle({
+	Name = "Head Dot", Flag = "esp_head_dot", Default = false,
+	Callback = function(v) espHeadDotEnabled = v end,
+})
+HeadDotToggle:Colorpicker({
+	Flag = "esp_head_dot_visible_color", Default = Color3.fromRGB(0, 255, 110),
+	Callback = function(c) espHeadDotVisibleColor = c end,
+})
+HeadDotToggle:Colorpicker({
+	Flag = "esp_head_dot_hidden_color", Default = Color3.fromRGB(255, 60, 60),
+	Callback = function(c) espHeadDotHiddenColor = c end,
+})
+HeadDotToggle:Colorpicker({
+	Flag = "esp_head_dot_outline_color", Default = Color3.fromRGB(0, 0, 0),
+	Callback = function(c) espHeadDotOutline = c end,
+})
+HeadDotToggle:Popup():Slider({
+	Name = "Size", Flag = "esp_head_dot_size", Min = 2, Max = 10, Default = 4, Decimals = 0,
+	Callback = function(v) espHeadDotRadius = v end,
+})
+
+-- ── Distance ──
+local DistToggle = EspSection:Toggle({
+	Name = "Distance", Flag = "esp_distance", Default = false,
+	Callback = function(v) espDistEnabled = v end,
+})
+DistToggle:Colorpicker({
+	Flag = "esp_distance_color", Default = Color3.fromRGB(200, 200, 200),
+	Callback = function(c) espDistColor = c end,
+})
+
+-- ── Skeleton ──
+local SkeletonToggle = EspSection:Toggle({
+	Name = "Skeleton", Flag = "esp_skeleton", Default = false,
+	Callback = function(v) espSkeletonEnabled = v end,
+})
+SkeletonToggle:Colorpicker({
+	Flag = "esp_skeleton_vis_color", Default = Color3.fromRGB(0, 255, 110),
+	Callback = function(c) espSkeletonVisColor = c end,
+})
+SkeletonToggle:Colorpicker({
+	Flag = "esp_skeleton_hidden_color", Default = Color3.fromRGB(255, 60, 60),
+	Callback = function(c) espSkeletonHiddenColor = c end,
+})
+
+-- ── Chams ──
+local ChamsToggle = EspSection:Toggle({
+	Name = "Chams", Flag = "esp_chams", Default = false,
+	Callback = function(v) Highlight:UpdateVisible(v) end,
+})
+ChamsToggle:Colorpicker({
+	Flag = "esp_chams_color", Default = Color3.fromRGB(0, 255, 110),
+	Callback = function(c) Highlight:UpdateColor(c) end,
+})
+ChamsToggle:Colorpicker({
+	Flag = "esp_chams_hidden_color", Default = Color3.fromRGB(255, 60, 60),
+	Callback = function(c) Highlight:UpdateHiddenColor(c) end,
+})
+ChamsToggle:Colorpicker({
+	Flag = "esp_chams_outline_color", Default = Color3.new(0, 0, 0),
+	Callback = function(c) Highlight:UpdateOutlineColor(c) end,
+})
+local ChamsPopup = ChamsToggle:Popup()
+ChamsPopup:Dropdown({
+	Name = "Depth Mode", Flag = "esp_chams_depth_mode",
+	Items = { "Always (X-Ray)", "Occluded (Realistic)" }, Default = "Always (X-Ray)",
+	Callback = function(v)
+		local mode = v == "Occluded (Realistic)"
+			and Enum.HighlightDepthMode.Occluded
+			or Enum.HighlightDepthMode.AlwaysOnTop
+		Highlight:UpdateDepthMode(mode)
+	end,
+})
+ChamsPopup:Slider({
+	Name = "Fill Transparency", Flag = "esp_chams_fill_trans", Min = 0, Max = 1, Default = 0, Decimals = 0.05,
+	Callback = function(v) Highlight:UpdateFillTransparency(v) end,
+})
+ChamsPopup:Slider({
+	Name = "Outline Transparency", Flag = "esp_chams_outline_trans", Min = 0, Max = 1, Default = 0, Decimals = 0.05,
+	Callback = function(v) Highlight:UpdateOutlineTransparency(v) end,
+})
+
+--==================== VISUALS TAB ====================--
+-- Previously this tab was created and left completely empty — a dead, confusing
+-- entry in the UI. Gave it an actual feature: a configurable crosshair overlay.
+local VisualsPage = Window:Page({ Name = "Visuals" })
+
+local crosshairEnabled = false
+local crosshairColor   = Color3.fromRGB(0, 255, 110)
+local crosshairOutline = Color3.fromRGB(0, 0, 0)
+local crosshairLength  = 6
+local crosshairThickness = 1.5
+local crosshairGap     = 4
+local crosshairDotEnabled = false
+
+local function newCrosshairLine(isOutline)
+	local line = Drawing.new("Line")
+	line.Visible = false
+	line.ZIndex = isOutline and 1 or 2
+	return line
+end
+
+local chLines = {
+	top    = newCrosshairLine(false), topOutline    = newCrosshairLine(true),
+	bottom = newCrosshairLine(false), bottomOutline = newCrosshairLine(true),
+	left   = newCrosshairLine(false), leftOutline   = newCrosshairLine(true),
+	right  = newCrosshairLine(false), rightOutline  = newCrosshairLine(true),
+}
+local chDot = Drawing.new("Circle")
+chDot.Visible = false
+chDot.Filled = true
+chDot.NumSides = 16
+chDot.ZIndex = 2
+local chDotOutline = Drawing.new("Circle")
+chDotOutline.Visible = false
+chDotOutline.Filled = true
+chDotOutline.NumSides = 16
+chDotOutline.ZIndex = 1
+
+RunService.RenderStepped:Connect(function()
+	if not crosshairEnabled then
+		for _, line in pairs(chLines) do line.Visible = false end
+		chDot.Visible = false
+		chDotOutline.Visible = false
+		return
+	end
+
+	local vp = workspace.CurrentCamera.ViewportSize
+	local cx, cy = vp.X / 2, vp.Y / 2
+	local gap, len, thick = crosshairGap, crosshairLength, crosshairThickness
+
+	local segments = {
+		{ chLines.top,    chLines.topOutline,    Vector2.new(cx, cy - gap - len), Vector2.new(cx, cy - gap) },
+		{ chLines.bottom, chLines.bottomOutline, Vector2.new(cx, cy + gap),       Vector2.new(cx, cy + gap + len) },
+		{ chLines.left,   chLines.leftOutline,   Vector2.new(cx - gap - len, cy), Vector2.new(cx - gap, cy) },
+		{ chLines.right,  chLines.rightOutline,  Vector2.new(cx + gap, cy),       Vector2.new(cx + gap + len, cy) },
+	}
+	for _, seg in ipairs(segments) do
+		local line, outline, from, to = seg[1], seg[2], seg[3], seg[4]
+		outline.From, outline.To = from, to
+		outline.Thickness, outline.Color, outline.Visible = thick + 1.5, crosshairOutline, true
+		line.From, line.To = from, to
+		line.Thickness, line.Color, line.Visible = thick, crosshairColor, true
+	end
+
+	if crosshairDotEnabled then
+		chDotOutline.Position, chDotOutline.Radius, chDotOutline.Color = Vector2.new(cx, cy), 2.5, crosshairOutline
+		chDotOutline.Visible = true
+		chDot.Position, chDot.Radius, chDot.Color = Vector2.new(cx, cy), 1.5, crosshairColor
+		chDot.Visible = true
+	else
+		chDot.Visible = false
+		chDotOutline.Visible = false
+	end
+end)
+
+local CrosshairSection = VisualsPage:Section({ Name = "Crosshair", Side = 1 })
+-- NOTE: Colorpicker only works as a sub-element of a Toggle in this UI library
+-- (confirmed earlier when a bare FovSection:Colorpicker() call errored) — so both
+-- colour pickers hang off the "Enabled" toggle, not the section directly.
+local CrosshairToggle = CrosshairSection:Toggle({
+	Name = "Enabled", Flag = "Visuals2CrosshairEnabled", Default = false,
+	Callback = function(v) crosshairEnabled = v end,
+})
+CrosshairToggle:Colorpicker({
+	Flag = "Visuals2CrosshairColor", Default = Color3.fromRGB(0, 255, 110),
+	Callback = function(c) crosshairColor = c end,
+})
+CrosshairToggle:Colorpicker({
+	Flag = "Visuals2CrosshairOutline", Default = Color3.fromRGB(0, 0, 0),
+	Callback = function(c) crosshairOutline = c end,
+})
+CrosshairSection:Toggle({
+	Name = "Center Dot", Flag = "Visuals2CrosshairDot", Default = false,
+	Callback = function(v) crosshairDotEnabled = v end,
+})
+CrosshairSection:Slider({
+	Name = "Length", Flag = "Visuals2CrosshairLength", Min = 2, Max = 20, Default = 6, Decimals = 0,
+	Callback = function(v) crosshairLength = v end,
+})
+CrosshairSection:Slider({
+	Name = "Thickness", Flag = "Visuals2CrosshairThickness", Min = 1, Max = 4, Default = 1.5, Decimals = 0.5,
+	Callback = function(v) crosshairThickness = v end,
+})
+CrosshairSection:Slider({
+	Name = "Gap", Flag = "Visuals2CrosshairGap", Min = 0, Max = 15, Default = 4, Decimals = 0,
+	Callback = function(v) crosshairGap = v end,
+})
+
+Window:InitSettings()
+
+Library:Notification({ Name = "ByteSense loaded", Time = 3 })
