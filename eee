@@ -836,10 +836,11 @@ function DrawingLibrary:MakeHighlight(targetOrProperties, properties)
                     end
                 end
 
-                if enabled and properties.VisibilityFn then
-                    local vis = properties.VisibilityFn(player)
-                    if properties.VisibleOnly and not vis then enabled = false end
-                    if properties.HiddenOnly  and vis     then enabled = false end
+                local vis = true
+                if properties.VisibilityFn then
+                    vis = properties.VisibilityFn(player)
+                    if enabled and properties.VisibleOnly and not vis then enabled = false end
+                    if enabled and properties.HiddenOnly  and vis     then enabled = false end
                 end
 
                 if properties.TeamColors then
@@ -849,7 +850,18 @@ function DrawingLibrary:MakeHighlight(targetOrProperties, properties)
                         or Color3.new(1, 1, 1)
                     hl.FillColor    = color
                     hl.OutlineColor = color
+                elseif properties.VisibilityFn and properties.UseHiddenColor and not vis then
+                    -- same pattern as MakeBox: swap to a distinct colour when the
+                    -- player is behind a wall instead of only hiding/dimming
+                    hl.FillColor    = properties.HiddenColor        or Color3.fromRGB(255, 60, 60)
+                    hl.OutlineColor = properties.HiddenOutlineColor or hl.OutlineColor
+                else
+                    hl.FillColor    = properties.FillColor    or hl.FillColor
+                    hl.OutlineColor = properties.OutlineColor or hl.OutlineColor
                 end
+
+                hl.FillTransparency = properties.FillTransparency ~= nil
+                    and properties.FillTransparency or hl.FillTransparency
 
                 hl.Enabled = enabled
             end
@@ -884,6 +896,18 @@ function DrawingLibrary:MakeHighlight(targetOrProperties, properties)
             UpdateVisibilityFn = function(self, fn) properties.VisibilityFn = fn end,
             UpdateVisibleOnly  = function(self, s)  properties.VisibleOnly  = s  end,
             UpdateHiddenOnly   = function(self, s)  properties.HiddenOnly   = s  end,
+            -- BUG FIX: main script calls Highlight:UpdateFillTransparency(v) for the
+            -- "Fill Transparency" slider, but this method never existed — added here,
+            -- and FillTransparency is now re-applied every frame (not just at creation).
+            UpdateFillTransparency = function(self, alpha)
+                properties.FillTransparency = alpha
+                for _, hl in pairs(highlights) do
+                    if hl and hl.Parent then hl.FillTransparency = alpha end
+                end
+            end,
+            UpdateUseHiddenColor    = function(self, s) properties.UseHiddenColor    = s end,
+            UpdateHiddenColor       = function(self, c) properties.HiddenColor       = c end,
+            UpdateHiddenOutlineColor = function(self, c) properties.HiddenOutlineColor = c end,
             UpdateDepthMode    = function(self, mode)
                 properties.DepthMode = mode
                 for _, hl in pairs(highlights) do
@@ -1402,6 +1426,10 @@ function DrawingLibrary:MakeHealthBar(target, properties)
         end,
 
         UpdateBarWidth      = function(self, w)  properties.BarWidth        = w  end,
+        -- BUG FIX: main script calls HealthBar:UpdateOffset(v) for the "Offset" slider,
+        -- but this method never existed on the wrapper — the slider would error as soon
+        -- as it moved. Added here.
+        UpdateOffset        = function(self, o)  properties.Offset          = o  end,
         UpdateTeammatesOnly = function(self, s)  properties.TeammatesOnly   = s  end,
         UpdateTeamCheck     = function(self, s)  properties.IgnoreTeammates = s  end,
         UpdateMaxDistance   = function(self, d)  properties.MaxDistance      = d  end,
