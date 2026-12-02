@@ -1,17 +1,11 @@
---============================================================
--- DrawingLibrary v3.0
--- Centralized · cached · throttled · occlusion-aware ESP
---============================================================
 local DrawingLibrary = {}
 
-DrawingLibrary.Drawings         = {}
-DrawingLibrary.Instances        = {}
-DrawingLibrary.ESPConnections   = {}
-DrawingLibrary.Subjects         = {}
+DrawingLibrary.Drawings = {}
+DrawingLibrary.Instances = {}
+DrawingLibrary.ESPConnections = {}
+
+DrawingLibrary.Subjects = {}
 DrawingLibrary.SubjectListeners = {}
-DrawingLibrary.Debug            = false
-DrawingLibrary._systems         = {}
-DrawingLibrary.VERSION          = "3.0.0"
 
 local Players          = game:GetService("Players")
 local RunService       = game:GetService("RunService")
@@ -19,56 +13,57 @@ local UserInputService = game:GetService("UserInputService")
 local LocalPlayer      = Players.LocalPlayer
 local Camera           = workspace.CurrentCamera
 
---============================================================
--- GUI root
---============================================================
-local _gradGui
 local function getRoot()
     local ok, hui = pcall(gethui)
     if ok and hui then return hui end
     return game:GetService("CoreGui")
 end
-local function getGradGui()
-    if _gradGui and _gradGui.Parent then return _gradGui end
+
+local _gradGui do
     local sg = Instance.new("ScreenGui")
     sg.Name           = "\0\0GradESP"
     sg.IgnoreGuiInset = true
     sg.ResetOnSpawn   = false
     sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
     sg.DisplayOrder   = 10
-    pcall(function() sg.Parent = getRoot() end)
-    _gradGui = sg
-    return sg
+    sg.Parent         = getRoot()
+    _gradGui          = sg
 end
 
---============================================================
--- Utilities
---============================================================
 local function buildSequence(colors)
     local n = #colors
     if n == 0 then return ColorSequence.new(Color3.new(1,1,1)) end
     if n == 1 then return ColorSequence.new(colors[1]) end
     local kps = {}
-    for i = 1, n do kps[i] = ColorSequenceKeypoint.new((i-1)/(n-1), colors[i]) end
+    for i = 1, n do
+        kps[i] = ColorSequenceKeypoint.new((i-1)/(n-1), colors[i])
+    end
     return ColorSequence.new(kps)
 end
+
 local function patchColor(colors, index, newColor)
     local copy = {}
     for i, c in ipairs(colors) do copy[i] = c end
-    copy[math.clamp(index, 1, #copy)] = newColor
+    local idx = math.clamp(index, 1, #copy)
+    copy[idx] = newColor
     return copy, buildSequence(copy)
 end
-local function safeDisconnect(conn)
-    if conn and conn.Disconnect then pcall(conn.Disconnect, conn) end
-end
-local function safeRemove(obj)
-    if obj and obj.Remove then pcall(obj.Remove, obj) end
+
+local function AddDrawing(drawing)
+    table.insert(DrawingLibrary.Drawings, drawing)
+    return drawing
 end
 
---============================================================
--- Subject system
---============================================================
-local function isSubject(p) return type(p) == "table" and p.IsPreview == true end
+local function AddInstance(instance)
+    table.insert(DrawingLibrary.Instances, instance)
+    return instance
+end
+
+local function isSubject(player)
+    return type(player) == "table" and player.IsPreview == true
+end
+
 function DrawingLibrary:AddSubject(subject)
     if not subject or table.find(self.Subjects, subject) then return subject end
     table.insert(self.Subjects, subject)
@@ -80,976 +75,51 @@ end
 DrawingLibrary.AttachPreview = DrawingLibrary.AddSubject
 
 local function TrackSubjects(library, target, properties, setup)
-    local lower = string.lower(target or "")
+    local lower = string.lower(target)
     if lower ~= "preview" and (lower ~= "all" or properties.Preview == false) then return end
     for _, subject in ipairs(library.Subjects) do setup(subject) end
     table.insert(library.SubjectListeners, setup)
 end
 
---============================================================
--- Player reference cache
---============================================================
-local PlayerRefs = {}
-local function WatchPlayer(p)
-    p.CharacterAdded:Connect(function() PlayerRefs[p] = nil end)
-end
-for _, p in ipairs(Players:GetPlayers()) do WatchPlayer(p) end
-Players.PlayerAdded:Connect(WatchPlayer)
-Players.PlayerRemoving:Connect(function(p) PlayerRefs[p] = nil end)
-
-local function GetPlayerRefs(player)
-    local refs = PlayerRefs[player]
-    if refs and refs.character == player.Character then return refs end
-    local char = player.Character
-    if not char then PlayerRefs[player] = nil; return nil end
-    refs = {
-        character = char,
-        humanoid  = char:FindFirstChildOfClass("Humanoid"),
-        root      = char:FindFirstChild("HumanoidRootPart"),
-        head      = char:FindFirstChild("Head"),
-        primary   = char.PrimaryPart or char:FindFirstChild("HumanoidRootPart"),
-    }
-    PlayerRefs[player] = refs
-    return refs
-end
-
---============================================================
--- Per-frame caches
---============================================================
-local FrameTick = 0
-local ViewportCache = {}
-local BoxCache      = {}
-
-local function NewFrame()
-    FrameTick = FrameTick + 1
-    ViewportCache = {}
-    BoxCache      = {}
-end
-
-local function Project(player, worldPos)
+local function Project(player, position)
     if isSubject(player) then
-        local pt, on = player:Project(worldPos)
-        return Vector3.new(pt.X, pt.Y, 0), on
+        local point, onScreen = player:Project(position)
+        return Vector3.new(point.X, point.Y, 0), onScreen
     end
-    local key = tostring(worldPos)
-    local c = ViewportCache[key]
-    if c then return c[1], c[2] end
-    local sp, os = Camera:WorldToViewportPoint(worldPos)
-    ViewportCache[key] = { sp, os }
-    return sp, os
+    return Camera:WorldToViewportPoint(position)
 end
 
-local function GetCharacterBox(player)
-    if BoxCache[player] ~= nil then
-        local c = BoxCache[player]
-        return c[1], c[2], c[3]
-    end
-    local refs = GetPlayerRefs(player)
-    if not refs or not refs.root or not refs.head then
-        BoxCache[player] = { nil, nil, false }
-        return nil, nil, false
-    end
-    local rootSp, onScreen = Project(player, refs.root.Position)
-    if not onScreen then
-        BoxCache[player] = { nil, nil, false }
-        return nil, nil, false
-    end
-    local headSp = Project(player, refs.head.Position + Vector3.new(0, 0.5, 0))
-    local legSp  = Project(player, refs.root.Position - Vector3.new(0, 3, 0))
-    local height = math.abs(headSp.Y - legSp.Y)
-    local width  = height * 0.5
-    local pos    = Vector2.new(rootSp.X - width * 0.5, headSp.Y)
-    local size   = Vector2.new(width, height)
-    BoxCache[player] = { pos, size, true }
-    return pos, size, true
+local function SubjectHidden(player)
+    return isSubject(player) and not player:IsVisible()
 end
 
---============================================================
--- Occlusion cache  (visible / hidden per player)
---============================================================
-local Occlusion = {
-    _cache   = {},       -- [player] = { visible = bool, tick = n }
-    _interval = 6,       -- recompute every N frames (≈10 Hz at 60fps)
-    _filter  = RaycastParams.new(),
-}
-Occlusion._filter.FilterType = Enum.RaycastFilterType.Exclude
-Occlusion._filter.IgnoreWater = true
+local function GetCharacterBox(character, player)
+    local rootPart = character:FindFirstChild("HumanoidRootPart")
+    local head     = character:FindFirstChild("Head")
+    if not rootPart or not head then return nil, nil, false end
 
-local function IsCharacterPart(inst)
-    if not inst then return false end
-    local m = inst:FindAncestorOfClass("Model")
-    while m do
-        if m:FindFirstChildOfClass("Humanoid") then return true end
-        m = m:FindAncestorOfClass("Model")
-    end
-    return false
+    local rootPos, onScreen = Project(player, rootPart.Position)
+    if not onScreen then return nil, nil, false end
+
+    local headPos = Project(player, head.Position + Vector3.new(0, 0.5, 0))
+    local legPos  = Project(player, rootPart.Position - Vector3.new(0, 3, 0))
+
+    local height   = math.abs(headPos.Y - legPos.Y)
+    local width    = height / 2
+    local size     = Vector2.new(width, height)
+    local position = Vector2.new(rootPos.X - width / 2, headPos.Y)
+
+    return position, size, true
 end
 
-local function RecomputeVisibility(player, refs)
-    if not refs or not refs.root or not refs.head then
-        return false
-    end
-    local origin = Camera.CFrame.Position
-    local target = refs.head.Position
-    local ignoreList = {}
-    if LocalPlayer.Character then table.insert(ignoreList, LocalPlayer.Character) end
-    if refs.character then table.insert(ignoreList, refs.character) end
-    Occlusion._filter.FilterDescendantsInstances = ignoreList
-    local dir = target - origin
-    local hit = workspace:Raycast(origin, dir, Occlusion._filter)
-    return hit == nil
-end
-
-local function GetVisibility(player)
-    if isSubject(player) then return true end
-    local entry = Occlusion._cache[player]
-    if entry and (FrameTick - entry.tick) < Occlusion._interval then
-        return entry.visible
-    end
-    local refs = GetPlayerRefs(player)
-    local visible = RecomputeVisibility(player, refs)
-    Occlusion._cache[player] = { visible = visible, tick = FrameTick }
-    return visible
-end
-
---============================================================
--- Filters
---============================================================
-local function ShouldRenderPlayer(player, props)
-    if not props.Visible then return false end
-    if player == LocalPlayer and not props.ShowLocal then return false end
-    if isSubject(player) and not player:IsVisible() then return false end
-    if not player.Parent then return false end
-    if props.MaxDistance then
-        local refs = GetPlayerRefs(player)
-        if refs and refs.root then
-            local camPos = isSubject(player) and player:CameraPosition()
-                or Camera.CFrame.Position
-            if (camPos - refs.root.Position).Magnitude > props.MaxDistance then
-                return false
-            end
-        end
-    end
-    if props.IgnoreDead then
-        local refs = GetPlayerRefs(player)
-        if not refs or not refs.humanoid or refs.humanoid.Health <= 0 then
-            return false
-        end
-    end
-    if props.IgnoreTeammates and player.Team ~= nil
-       and player.Team == LocalPlayer.Team then return false end
-    if props.TeammatesOnly and not (player.Team ~= nil
-       and player.Team == LocalPlayer.Team) then return false end
-    if props.VisibilityFilter and not props.VisibilityFilter(player) then return false end
-
-    -- Visibility gating
-    if props.VisibilityMode == "filter" and props.OnlyVisible then
-        if not GetVisibility(player) then return false end
-    end
-    return true
-end
-
--- Resolve final color for a player based on occlusion + VisibilityMode
-local function GetRenderColor(player, props, default)
-    if props.ColorFilter then
-        local c = props.ColorFilter(player)
-        if c then return c end
-    end
-    if props.VisibilityMode == "color" then
-        local visible = GetVisibility(player)
-        if visible and props.VisibilityColor then return props.VisibilityColor end
-        if not visible and props.HiddenColor then return props.HiddenColor end
-    end
-    return props.Color or default
-end
-
---============================================================
--- Central render pipeline
---============================================================
-local function RegisterSystem(sys)
-    table.insert(DrawingLibrary._systems, sys)
-    table.insert(DrawingLibrary.Drawings, sys)
-    return sys
-end
-
-local function CreateSystem(props)
-    return {
-        _enabled        = true,
-        _destroyed      = false,
-        _accum          = 0,
-        _updateInterval = (props.UpdateRate and props.UpdateRate > 0)
-                          and (1 / props.UpdateRate) or 0,
-    }
-end
-
-local function Central(dt)
-    NewFrame()
-    local systems = DrawingLibrary._systems
-    for i = #systems, 1, -1 do
-        if systems[i]._destroyed then table.remove(systems, i) end
-    end
-    for _, sys in ipairs(systems) do
-        if sys._enabled then
-            local run = true
-            if sys._updateInterval > 0 then
-                sys._accum = sys._accum + dt
-                if sys._accum < sys._updateInterval then run = false end
-                if run then sys._accum = 0 end
-            end
-            if run and type(sys._render) == "function" then
-                local ok, err = pcall(sys._render, sys, dt)
-                if not ok and DrawingLibrary.Debug then
-                    warn("[DrawingLibrary] render error: " .. tostring(err))
-                end
-            end
-        end
-    end
-end
-RunService.RenderStepped:Connect(Central)
-
---============================================================
--- Player iteration helper
---============================================================
-local function ForEachTrackedPlayer(target, properties, objects, createFn, removeFn)
-    local lower = string.lower(target or "")
-    if lower == "all" then
-        for _, p in ipairs(Players:GetPlayers()) do createFn(p) end
-        table.insert(DrawingLibrary.ESPConnections,
-            Players.PlayerAdded:Connect(createFn))
-        table.insert(DrawingLibrary.ESPConnections,
-            Players.PlayerRemoving:Connect(removeFn))
-    elseif lower ~= "preview" then
-        local p = Players:FindFirstChild(target)
-        if p then createFn(p) end
-    end
-    TrackSubjects(DrawingLibrary, target, properties, createFn)
-end
-
---============================================================
--- Box bundle
---============================================================
-local function CreateBoxBundle(props)
-    local outline = Drawing.new("Square")
-    outline.Color        = props.Color or Color3.new(1,1,1)
-    outline.Thickness    = props.Thickness or 1
-    outline.Transparency = props.Transparency or 1
-    outline.Filled       = false
-    outline.Visible      = false
-
-    local border = Drawing.new("Square")
-    border.Color        = props.BorderColor or Color3.new(0,0,0)
-    border.Thickness    = props.BorderThickness or 1
-    border.Transparency = 1
-    border.Filled       = false
-    border.Visible      = false
-
-    local corners = {}
-    if props.Corner then
-        for i = 1, 8 do
-            local ln = Drawing.new("Line")
-            ln.Color        = props.CornerColor or props.Color or Color3.new(1,1,1)
-            ln.Thickness    = props.CornerThickness or props.Thickness or 1
-            ln.Transparency = props.Transparency or 1
-            ln.Visible      = false
-            corners[i] = ln
-        end
-    end
-
-    local frame = Instance.new("Frame")
-    frame.BorderSizePixel        = 0
-    frame.BackgroundColor3       = Color3.new(1,1,1)
-    frame.BackgroundTransparency = props.FillTransparency or 0.5
-    frame.Visible                = false
-    frame.ZIndex                 = 2
-    frame.Parent                 = getGradGui()
-
-    local uig = Instance.new("UIGradient")
-    uig.Color    = buildSequence(props.GradientColors or {
-        Color3.fromRGB(255,0,0), Color3.fromRGB(0,255,0), Color3.fromRGB(0,0,255),
-    })
-    uig.Rotation = props.GradientRotation or 0
-    uig.Parent   = frame
-
-    return { outline = outline, border = border, corners = corners,
-             frame = frame, uig = uig, _lastGradSig = nil }
-end
-local function DestroyBoxBundle(b)
-    safeRemove(b.outline); safeRemove(b.border)
-    for _, ln in ipairs(b.corners) do safeRemove(ln) end
-    if b.frame then b.frame:Destroy() end
-end
-local function HideBoxBundle(b)
-    if not b then return end
-    b.outline.Visible = false
-    b.border.Visible  = false
-    b.frame.Visible   = false
-    for _, ln in ipairs(b.corners) do ln.Visible = false end
-end
-local function UpdateBoxBundle(b, player, props, pos, size, spin)
-    local color = GetRenderColor(player, props, Color3.new(1,1,1))
-
-    if b.outline then
-        b.outline.Position     = pos
-        b.outline.Size         = size
-        b.outline.Color        = color
-        b.outline.Thickness    = props.Thickness or 1
-        b.outline.Transparency = props.Transparency or 1
-        b.outline.Visible      = true
-    end
-    if b.border then
-        if props.ShowBorder then
-            b.border.Position  = pos
-            b.border.Size      = size
-            b.border.Thickness = props.BorderThickness or 1
-            b.border.Visible   = true
-        else
-            b.border.Visible = false
-        end
-    end
-    if props.Corner and b.corners and #b.corners == 8 then
-        local segX, segY = size.X * 0.25, size.Y * 0.25
-        local x1, y1, x2, y2 = pos.X, pos.Y, pos.X + size.X, pos.Y + size.Y
-        local segs = {
-            { x1, y1, x1+segX, y1 }, { x1, y1, x1, y1+segY },
-            { x2, y1, x2-segX, y1 }, { x2, y1, x2, y1+segY },
-            { x1, y2, x1+segX, y2 }, { x1, y2, x1, y2-segY },
-            { x2, y2, x2-segX, y2 }, { x2, y2, x2, y2-segY },
-        }
-        for i, s in ipairs(segs) do
-            local ln = b.corners[i]
-            ln.From         = Vector2.new(s[1], s[2])
-            ln.To           = Vector2.new(s[3], s[4])
-            ln.Color        = props.CornerColor or color
-            ln.Thickness    = props.CornerThickness or props.Thickness or 1
-            ln.Transparency = props.Transparency or 1
-            ln.Visible      = true
-        end
-    end
-    local gradOn = props.Gradient ~= false
-    if gradOn and props.Fill ~= false and b.frame and b.uig then
-        b.frame.Position             = UDim2.fromOffset(pos.X, pos.Y)
-        b.frame.Size                 = UDim2.fromOffset(size.X, size.Y)
-        b.frame.BackgroundTransparency = props.FillTransparency or 0.5
-        b.frame.Visible              = true
-        b.uig.Enabled                = true
-        local gcol = props.GradientColors
-        local sig = gcol and table.concat(
-            { tostring(#gcol), tostring(gcol[1]), tostring(gcol[#gcol]) }, "|") or "def"
-        if sig ~= b._lastGradSig then
-            b.uig.Color    = buildSequence(gcol or {
-                Color3.fromRGB(255,0,0), Color3.fromRGB(0,255,0), Color3.fromRGB(0,0,255) })
-            b._lastGradSig = sig
-        end
-        if props.GradientSpin ~= false then
-            b.uig.Rotation = spin % 360
-        end
-    else
-        if b.frame then b.frame.Visible = false end
-    end
-end
-
---============================================================
--- MakeBox
---============================================================
-function DrawingLibrary:MakeBox(targetOrProperties, properties)
-    if type(targetOrProperties) == "table" and not properties then
-        local p = targetOrProperties
-        local box = Drawing.new("Square")
-        box.Visible      = p.Visible      or false
-        box.Color        = p.Color        or Color3.new(1,1,1)
-        box.Thickness    = p.Thickness    or 1
-        box.Transparency = p.Transparency or 1
-        box.Filled       = p.Filled       or false
-        box.Position     = p.Position     or Vector2.new(0,0)
-        box.Size         = p.Size         or Vector2.new(100,100)
-        return RegisterSystem({
-            _enabled = false, _destroyed = false,
-            Object = box,
-            UpdateVisible = function(self, s) self.Object.Visible = s end,
-            UpdateColor   = function(self, c) self.Object.Color   = c end,
-            Destroy       = function(self) safeRemove(self.Object); self._destroyed = true end,
-            Remove        = function(self) self:Destroy() end,
-        })
-    end
-
-    properties = properties or {}
-    local props   = properties
-    local objects = {}
-    local system  = CreateSystem(props)
-    local spin    = 0
-
-    local function createFor(player)
-        if player == LocalPlayer and not props.ShowLocal then return end
-        if objects[player] then return end
-        objects[player] = CreateBoxBundle(props)
-    end
-    local function removeFor(player)
-        local b = objects[player]
-        if b then DestroyBoxBundle(b); objects[player] = nil end
-    end
-    ForEachTrackedPlayer(targetOrProperties, props, objects, createFor, removeFor)
-
-    system._render = function(self, dt)
-        spin = (spin + dt * (props.GradientSpeed or 0)) % 360
-        for player, b in pairs(objects) do
-            local ok, pos, size = pcall(function()
-                if not ShouldRenderPlayer(player, props) then return false end
-                local p, s, on = GetCharacterBox(player)
-                if not on then return false end
-                return p, s
-            end)
-            if ok and pos ~= false and size then
-                UpdateBoxBundle(b, player, props, pos, size, spin)
-            else
-                HideBoxBundle(b)
-            end
-        end
-    end
-
-    system.UpdateVisible = function(self, s)
-        props.Visible = s
-        if not s then for _, b in pairs(objects) do HideBoxBundle(b) end end
-    end
-    system.UpdateColor          = function(self, c) props.Color = c end
-    system.UpdateVisibilityMode = function(self, mode) props.VisibilityMode = mode end
-    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
-    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
-    system.UpdateOnlyVisible     = function(self, b) props.OnlyVisible = b end
-    system.UpdateThickness      = function(self, t) props.Thickness = t end
-    system.UpdateGradientColors = function(self, cols)
-        props.GradientColors = cols
-        for _, b in pairs(objects) do b._lastGradSig = nil end
-    end
-    system.UpdateGradientColor  = function(self, i, c)
-        local new = patchColor(props.GradientColors or {
-            Color3.new(1,0,0), Color3.new(0,1,0), Color3.new(0,0,1) }, i, c)
-        props.GradientColors = new
-        for _, b in pairs(objects) do b._lastGradSig = nil end
-    end
-    system.UpdateGradient      = function(self, s) props.Gradient = s end
-    system.UpdateGradientSpin  = function(self, s) props.GradientSpin = s end
-    system.UpdateGradientSpeed = function(self, s) props.GradientSpeed = s end
-    system.UpdateFill          = function(self, s) props.Fill = s end
-    system.UpdateFillTransparency = function(self, a) props.FillTransparency = a end
-    system.UpdateTeamCheck     = function(self, s) props.IgnoreTeammates = s end
-    system.UpdateTeammatesOnly = function(self, s) props.TeammatesOnly = s end
-    system.Destroy = function(self)
-        for p in pairs(objects) do removeFor(p) end
-        self._destroyed = true
-    end
-    system.Remove = function(self) self:Destroy() end
-
-    return RegisterSystem(system)
-end
-
---============================================================
--- MakeText / MakeName
---============================================================
-function DrawingLibrary:MakeText(targetOrProperties, properties)
-    if type(targetOrProperties) == "table" and not properties then
-        local p = targetOrProperties
-        local t = Drawing.new("Text")
-        t.Visible      = p.Visible      or false
-        t.Color        = p.Color        or Color3.new(1,1,1)
-        t.Text         = p.Text         or "Text"
-        t.Size         = p.Size         or 16
-        t.Center       = p.Center       ~= false
-        t.Outline      = p.Outline      ~= false
-        t.OutlineColor = p.OutlineColor or Color3.new(0,0,0)
-        t.Position     = p.Position     or Vector2.new(0,0)
-        t.Font         = p.Font         or 2
-        return RegisterSystem({
-            _enabled = false, _destroyed = false,
-            Object = t,
-            UpdateText     = function(self, v) self.Object.Text     = tostring(v) end,
-            UpdateSize     = function(self, v) self.Object.Size     = v end,
-            UpdateFont     = function(self, v) self.Object.Font     = v end,
-            UpdatePosition = function(self, v) self.Object.Position = v end,
-            UpdateColor    = function(self, v) self.Object.Color    = v end,
-            UpdateVisible  = function(self, v) self.Object.Visible  = v end,
-            Destroy        = function(self) safeRemove(self.Object); self._destroyed = true end,
-            Remove         = function(self) self:Destroy() end,
-        })
-    end
-
-    if type(targetOrProperties) ~= "string" then return end
-    local props   = properties or {}
-    local objects = {}
-    local system  = CreateSystem(props)
-
-    local function createFor(player)
-        if player == LocalPlayer and not props.ShowLocal then return end
-        if objects[player] then return end
-        local t = Drawing.new("Text")
-        t.Center       = props.Center ~= false
-        t.Outline      = props.Outline ~= false
-        t.OutlineColor = props.OutlineColor or Color3.new(0,0,0)
-        t.Font         = props.Font or 2
-        t.Visible      = false
-        objects[player] = { obj = t, _lastText = nil }
-    end
-    local function removeFor(player)
-        local b = objects[player]
-        if b then safeRemove(b.obj); objects[player] = nil end
-    end
-    ForEachTrackedPlayer(targetOrProperties, props, objects, createFor, removeFor)
-
-    system._render = function(self)
-        for player, b in pairs(objects) do
-            local ok, pos, size = pcall(function()
-                if not ShouldRenderPlayer(player, props) then return false end
-                local p, s, on = GetCharacterBox(player)
-                if not on then return false end
-                return p, s
-            end)
-            if ok and pos ~= false and size then
-                local refs = GetPlayerRefs(player)
-                local humanoid = refs and refs.humanoid
-                local textContent = props.Text or "Name"
-                local finalStr = ""
-                if type(textContent) == "function" then
-                    local okc, res = pcall(textContent, player)
-                    finalStr = okc and tostring(res or "") or ""
-                elseif string.find(textContent, "[health]", 1, true) then
-                    local hp = humanoid and math.floor(humanoid.Health) or 0
-                    finalStr = string.gsub(textContent, "%[health%]", tostring(hp))
-                elseif string.lower(textContent) == "health" then
-                    finalStr = "HP: " .. tostring(humanoid and math.floor(humanoid.Health) or 0)
-                else
-                    finalStr = textContent
-                end
-                if finalStr ~= b._lastText then
-                    b.obj.Text = finalStr
-                    b._lastText = finalStr
-                end
-                local tSize = props.Size or 16
-                b.obj.Size     = tSize
-                b.obj.Font     = props.Font or 2
-                b.obj.Position = Vector2.new(pos.X + size.X/2, pos.Y - tSize - 2)
-                b.obj.Color    = GetRenderColor(player, props, Color3.new(1,1,1))
-                b.obj.Visible  = true
-            else
-                b.obj.Visible = false
-            end
-        end
-    end
-
-    system.UpdateVisible = function(self, s)
-        props.Visible = s
-        if not s then for _, b in pairs(objects) do b.obj.Visible = false end end
-    end
-    system.UpdateText   = function(self, v) props.Text = v; for _, b in pairs(objects) do b._lastText = nil end end
-    system.UpdateColor  = function(self, c) props.Color = c end
-    system.UpdateVisibilityMode = function(self, m) props.VisibilityMode = m end
-    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
-    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
-    system.UpdateOnlyVisible     = function(self, b) props.OnlyVisible = b end
-    system.UpdateSize   = function(self, s) props.Size = s end
-    system.UpdateFont   = function(self, f) props.Font = f end
-    system.UpdateTeamCheck = function(self, s) props.IgnoreTeammates = s end
-    system.Destroy = function(self)
-        for p in pairs(objects) do removeFor(p) end
-        self._destroyed = true
-    end
-    system.Remove = function(self) self:Destroy() end
-    return RegisterSystem(system)
-end
-
-function DrawingLibrary:MakeName(target, properties)
-    properties = properties or {}
-    if type(target) == "string" then
-        properties.Text = function(p) return p.Name end
-    end
-    return self:MakeText(target, properties)
-end
-
---============================================================
--- MakeLine (tracer)
---============================================================
-function DrawingLibrary:MakeLine(targetOrProperties, properties)
-    if type(targetOrProperties) == "table" and not properties then
-        local p = targetOrProperties
-        local ln = Drawing.new("Line")
-        ln.Visible      = p.Visible      or false
-        ln.Color        = p.Color        or Color3.new(1,1,1)
-        ln.Thickness    = p.Thickness    or 1
-        ln.Transparency = p.Transparency or 1
-        ln.From         = p.From         or Vector2.new(0,0)
-        ln.To           = p.To           or Vector2.new(100,100)
-        return RegisterSystem({
-            _enabled = false, _destroyed = false,
-            Object = ln,
-            UpdateVisible = function(self, s) self.Object.Visible = s end,
-            Destroy       = function(self) safeRemove(self.Object); self._destroyed = true end,
-            Remove        = function(self) self:Destroy() end,
-        })
-    end
-
-    if type(targetOrProperties) ~= "string" then return end
-    local props   = properties or {}
-    local objects = {}
-    local system  = CreateSystem(props)
-
-    local function createFor(player)
-        if player == LocalPlayer and not props.ShowLocal then return end
-        if objects[player] then return end
-        local ln = Drawing.new("Line")
-        ln.Color        = props.Color or Color3.new(1,1,1)
-        ln.Thickness    = props.Thickness or 1
-        ln.Transparency = props.Transparency or 1
-        ln.Visible      = false
-        objects[player] = ln
-    end
-    local function removeFor(player)
-        if objects[player] then safeRemove(objects[player]); objects[player] = nil end
-    end
-    ForEachTrackedPlayer(targetOrProperties, props, objects, createFor, removeFor)
-
-    system._render = function(self)
-        local vp = Camera.ViewportSize
-        for player, ln in pairs(objects) do
-            local ok, pos, size = pcall(function()
-                if not ShouldRenderPlayer(player, props) then return false end
-                local p, s, on = GetCharacterBox(player)
-                if not on then return false end
-                return p, s
-            end)
-            if ok and pos ~= false and size then
-                local from = isSubject(player) and player:Origin() or props.From
-                    or Vector2.new(vp.X / 2, vp.Y)
-                ln.From    = from
-                ln.To      = Vector2.new(pos.X + size.X/2, pos.Y + size.Y)
-                ln.Color   = GetRenderColor(player, props, Color3.new(1,1,1))
-                ln.Visible = true
-            else
-                ln.Visible = false
-            end
-        end
-    end
-
-    system.UpdateVisible   = function(self, s) props.Visible = s end
-    system.UpdateColor     = function(self, c) props.Color = c end
-    system.UpdateVisibilityMode  = function(self, m) props.VisibilityMode = m end
-    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
-    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
-    system.UpdateOnlyVisible     = function(self, b) props.OnlyVisible = b end
-    system.UpdateThickness = function(self, t) props.Thickness = t end
-    system.UpdateTeamCheck = function(self, s) props.IgnoreTeammates = s end
-    system.Destroy = function(self)
-        for p in pairs(objects) do removeFor(p) end
-        self._destroyed = true
-    end
-    system.Remove = function(self) self:Destroy() end
-    return RegisterSystem(system)
-end
-
---============================================================
--- MakeSkeleton
---============================================================
-local R15_BONES = {
-    { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
-    { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" },
-    { "LeftLowerArm", "LeftHand" },
-    { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" },
-    { "RightLowerArm", "RightHand" },
-    { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" },
-    { "LeftLowerLeg", "LeftFoot" },
-    { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" },
-    { "RightLowerLeg", "RightFoot" },
-}
-local R6_BONES = {
-    { "Head", "Torso" }, { "Torso", "Left Arm" },
-    { "Torso", "Right Arm" }, { "Torso", "Left Leg" },
-    { "Torso", "Right Leg" },
-}
-
-function DrawingLibrary:MakeSkeleton(target, properties)
-    if type(target) ~= "string" then return end
-    local props   = properties or {}
-    local objects = {}
-    local system  = CreateSystem(props)
-
-    local function createFor(player)
-        if player == LocalPlayer and not props.ShowLocal then return end
-        if objects[player] then return end
-        local lines = {}
-        for _ = 1, 15 do
-            local ln = Drawing.new("Line")
-            ln.Color        = props.Color or Color3.new(1,1,1)
-            ln.Thickness    = props.Thickness or 1
-            ln.Transparency = props.Transparency or 1
-            ln.Visible      = false
-            table.insert(lines, ln)
-        end
-        objects[player] = { lines = lines }
-    end
-    local function removeFor(player)
-        local b = objects[player]
-        if b then for _, ln in ipairs(b.lines) do safeRemove(ln) end; objects[player] = nil end
-    end
-    ForEachTrackedPlayer(target, props, objects, createFor, removeFor)
-
-    system._render = function(self)
-        for player, b in pairs(objects) do
-            local ok = pcall(function()
-                if not ShouldRenderPlayer(player, props) then
-                    for _, ln in ipairs(b.lines) do ln.Visible = false end
-                    return
-                end
-                local refs = GetPlayerRefs(player)
-                if not refs or not refs.character then
-                    for _, ln in ipairs(b.lines) do ln.Visible = false end
-                    return
-                end
-                local bones = refs.character:FindFirstChild("UpperTorso") and R15_BONES or R6_BONES
-                local color = GetRenderColor(player, props, Color3.new(1,1,1))
-                local idx = 1
-                for _, pair in ipairs(bones) do
-                    local a = refs.character:FindFirstChild(pair[1])
-                    local c = refs.character:FindFirstChild(pair[2])
-                    if a and c then
-                        local pa, onA = Project(player, a.Position)
-                        local pc, onC = Project(player, c.Position)
-                        local ln = b.lines[idx]
-                        if ln and onA and onC then
-                            ln.From         = Vector2.new(pa.X, pa.Y)
-                            ln.To           = Vector2.new(pc.X, pc.Y)
-                            ln.Color        = color
-                            ln.Thickness    = props.Thickness or 1
-                            ln.Transparency = props.Transparency or 1
-                            ln.Visible      = true
-                        elseif ln then
-                            ln.Visible = false
-                        end
-                        idx = idx + 1
-                    end
-                end
-                for i = idx, #b.lines do b.lines[i].Visible = false end
-            end)
-            if not ok then
-                for _, ln in ipairs(b.lines) do ln.Visible = false end
-            end
-        end
-    end
-
-    system.UpdateVisible   = function(self, s) props.Visible = s end
-    system.UpdateColor     = function(self, c) props.Color = c end
-    system.UpdateVisibilityMode  = function(self, m) props.VisibilityMode = m end
-    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
-    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
-    system.UpdateOnlyVisible     = function(self, b) props.OnlyVisible = b end
-    system.UpdateThickness = function(self, t) props.Thickness = t end
-    system.UpdateTeamCheck = function(self, s) props.IgnoreTeammates = s end
-    system.Destroy = function(self)
-        for p in pairs(objects) do removeFor(p) end
-        self._destroyed = true
-    end
-    system.Remove = function(self) self:Destroy() end
-    return RegisterSystem(system)
-end
-
---============================================================
--- MakeHeadDot
---============================================================
-function DrawingLibrary:MakeHeadDot(target, properties)
-    if type(target) ~= "string" then return end
-    local props   = properties or {}
-    local objects = {}
-    local system  = CreateSystem(props)
-    local radius  = props.Radius or 3
-
-    local function createFor(player)
-        if player == LocalPlayer and not props.ShowLocal then return end
-        if objects[player] then return end
-        local c = Drawing.new("Circle")
-        c.Filled    = true
-        c.Radius    = radius
-        c.NumSides  = 12
-        c.Thickness = 1
-        c.Visible   = false
-        objects[player] = c
-    end
-    local function removeFor(player)
-        if objects[player] then safeRemove(objects[player]); objects[player] = nil end
-    end
-    ForEachTrackedPlayer(target, props, objects, createFor, removeFor)
-
-    system._render = function(self)
-        for player, c in pairs(objects) do
-            local ok, sp = pcall(function()
-                if not ShouldRenderPlayer(player, props) then return nil end
-                local refs = GetPlayerRefs(player)
-                if not refs or not refs.head then return nil end
-                local p, on = Project(player, refs.head.Position)
-                if not on then return nil end
-                return p
-            end)
-            if ok and sp then
-                c.Position     = Vector2.new(sp.X, sp.Y)
-                c.Radius       = radius
-                c.Color        = GetRenderColor(player, props, Color3.new(1,0,0))
-                c.Transparency = props.Transparency or 1
-                c.Visible      = true
-            else
-                c.Visible = false
-            end
-        end
-    end
-    system.UpdateVisible = function(self, s) props.Visible = s end
-    system.UpdateColor   = function(self, c) props.Color = c end
-    system.UpdateVisibilityMode  = function(self, m) props.VisibilityMode = m end
-    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
-    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
-    system.UpdateOnlyVisible     = function(self, b) props.OnlyVisible = b end
-    system.Destroy = function(self)
-        for p in pairs(objects) do removeFor(p) end
-        self._destroyed = true
-    end
-    system.Remove = function(self) self:Destroy() end
-    return RegisterSystem(system)
-end
-
---============================================================
--- MakeDistance
---============================================================
-function DrawingLibrary:MakeDistance(target, properties)
-    if type(target) ~= "string" then return end
-    local props   = properties or {}
-    local objects = {}
-    local system  = CreateSystem(props)
-
-    local function createFor(player)
-        if player == LocalPlayer and not props.ShowLocal then return end
-        if objects[player] then return end
-        local t = Drawing.new("Text")
-        t.Center       = true
-        t.Outline      = true
-        t.OutlineColor = Color3.new(0,0,0)
-        t.Font         = 2
-        t.Size         = props.Size or 13
-        t.Visible      = false
-        objects[player] = { obj = t, _last = nil }
-    end
-    local function removeFor(player)
-        local b = objects[player]
-        if b then safeRemove(b.obj); objects[player] = nil end
-    end
-    ForEachTrackedPlayer(target, props, objects, createFor, removeFor)
-
-    system._render = function(self)
-        local camPos = Camera.CFrame.Position
-        for player, b in pairs(objects) do
-            local ok, pos, size, dist = pcall(function()
-                if not ShouldRenderPlayer(player, props) then return false end
-                local refs = GetPlayerRefs(player)
-                if not refs or not refs.root then return false end
-                local p, s, on = GetCharacterBox(player)
-                if not on then return false end
-                local cam = isSubject(player) and player:CameraPosition() or camPos
-                return p, s, math.floor((cam - refs.root.Position).Magnitude)
-            end)
-            if ok and pos ~= false and size then
-                local text = tostring(dist) .. "m"
-                if text ~= b._last then b.obj.Text = text; b._last = text end
-                b.obj.Size     = props.Size or 13
-                b.obj.Color    = GetRenderColor(player, props, Color3.new(1,1,1))
-                b.obj.Position = Vector2.new(pos.X + size.X/2, pos.Y + size.Y + 2)
-                b.obj.Visible  = true
-            else
-                b.obj.Visible = false
-            end
-        end
-    end
-    system.UpdateVisible = function(self, s) props.Visible = s end
-    system.UpdateColor   = function(self, c) props.Color = c end
-    system.UpdateVisibilityMode  = function(self, m) props.VisibilityMode = m end
-    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
-    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
-    system.UpdateOnlyVisible     = function(self, b) props.OnlyVisible = b end
-    system.Destroy = function(self)
-        for p in pairs(objects) do removeFor(p) end
-        self._destroyed = true
-    end
-    system.Remove = function(self) self:Destroy() end
-    return RegisterSystem(system)
-end
-
---============================================================
--- MakeArrow
---============================================================
-function DrawingLibrary:MakeArrow(target, properties)
-    if type(target) ~= "string" then return end
-    local props   = properties or {}
-    local objects = {}
-    local system  = CreateSystem(props)
-
-    local function createFor(player)
-        if player == LocalPlayer and not props.ShowLocal then return end
-        if objects[player] then return end
-        local tri = Drawing.new("Triangle")
-        tri.Filled    = true
-        tri.Thickness = 1
-        tri.Visible   = false
-        objects[player] = tri
-    end
-    local function removeFor(player)
-        if objects[player] then safeRemove(objects[player]); objects[player] = nil end
-    end
-    ForEachTrackedPlayer(target, props, objects, createFor, removeFor)
-
-    system._render = function(self)
-        local vp = Camera.ViewportSize
-        local cx, cy = vp.X / 2, vp.Y / 2
-        local R = props.Radius or 100
-        for player, tri in pairs(objects) do
-            local ok, sp = pcall(function()
-                if not ShouldRenderPlayer(player, props) then return nil end
-                local refs = GetPlayerRefs(player)
-                if not refs or not refs.root then return nil end
-                local p, on = Project(player, refs.root.Position)
-                if on then return nil end
-                return p
-            end)
-            if ok and sp then
-                local dx, dy = sp.X - cx, sp.Y - cy
-                local ang = math.atan2(dy, dx)
-                local px, py = cx + math.cos(ang) * R, cy + math.sin(ang) * R
-                local a1 = ang + math.rad(140)
-                local a2 = ang - math.rad(140)
-                tri.PointA = Vector2.new(px, py)
-                tri.PointB = Vector2.new(px + math.cos(a1)*10, py + math.sin(a1)*10)
-                tri.PointC = Vector2.new(px + math.cos(a2)*10, py + math.sin(a2)*10)
-                tri.Color   = GetRenderColor(player, props, Color3.new(1,1,1))
-                tri.Visible = true
-            else
-                tri.Visible = false
-            end
-        end
-    end
-    system.UpdateVisible = function(self, s) props.Visible = s end
-    system.UpdateColor   = function(self, c) props.Color = c end
-    system.UpdateVisibilityMode  = function(self, m) props.VisibilityMode = m end
-    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
-    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
-    system.UpdateOnlyVisible     = function(self, b) props.OnlyVisible = b end
-    system.Destroy = function(self)
-        for p in pairs(objects) do removeFor(p) end
-        self._destroyed = true
-    end
-    system.Remove = function(self) self:Destroy() end
-    return RegisterSystem(system)
-end
-
---============================================================
--- Weapon helper
---============================================================
 local function GetWeaponName(player, character, customPath)
     if customPath then
-        if typeof(customPath) == "Instance" then return customPath.Name end
-        if type(customPath) == "string" then
+        if typeof(customPath) == "Instance" then
+            return customPath.Name
+        elseif type(customPath) == "string" then
             local root = game
-            for seg in string.gmatch(customPath, "[^/]+") do
-                root = root:FindFirstChild(seg)
+            for segment in string.gmatch(customPath, "[^/]+") do
+                root = root:FindFirstChild(segment)
                 if not root then break end
             end
             if root then return root.Name end
@@ -1061,9 +131,9 @@ local function GetWeaponName(player, character, customPath)
         end
     end
     if player then
-        local bp = player:FindFirstChild("Backpack")
-        if bp then
-            for _, obj in ipairs(bp:GetChildren()) do
+        local backpack = player:FindFirstChild("Backpack")
+        if backpack then
+            for _, obj in ipairs(backpack:GetChildren()) do
                 if obj:IsA("Tool") then return obj.Name end
             end
         end
@@ -1071,470 +141,1344 @@ local function GetWeaponName(player, character, customPath)
     return "None"
 end
 
---============================================================
--- MakeHealthBar
---============================================================
-function DrawingLibrary:MakeHealthBar(target, properties)
-    if type(target) ~= "string" then return end
-    local props   = properties or {}
-    local objects = {}
-    local system  = CreateSystem(props)
-    local gui     = getGradGui()
-
-    local function defaultColors()
-        return props.GradientColors or {
-            Color3.fromRGB(255,0,0), Color3.fromRGB(255,200,0), Color3.fromRGB(0,255,0) }
+function DrawingLibrary:ClearAll()
+    for _, conn in pairs(self.ESPConnections) do
+        if conn.Disconnect then conn:Disconnect() end
     end
-    local function createFor(player)
-        if player == LocalPlayer and not props.ShowLocal then return end
-        if objects[player] then return end
-        local bg = Instance.new("Frame")
-        bg.BorderSizePixel        = 0
-        bg.BackgroundColor3       = props.BackgroundColor or Color3.fromRGB(0,0,0)
-        bg.BackgroundTransparency = props.BackgroundAlpha or 0.5
-        bg.Visible                = false
-        bg.ZIndex                 = 2
-        bg.Parent                 = gui
+    self.ESPConnections = {}
 
-        local fill = Instance.new("Frame")
-        fill.BorderSizePixel        = 0
-        fill.BackgroundColor3       = Color3.new(1,1,1)
-        fill.BackgroundTransparency = props.BarTransparency or 0
-        fill.Visible                = false
-        fill.ZIndex                 = 3
-        fill.Parent                 = gui
-
-        local uig = Instance.new("UIGradient")
-        uig.Color    = buildSequence(defaultColors())
-        uig.Rotation = 270
-        uig.Parent   = fill
-
-        local distText = Drawing.new("Text")
-        distText.Center = true; distText.Outline = true
-        distText.OutlineColor = Color3.new(0,0,0); distText.Font = 2
-        distText.Color = props.DistanceColor or Color3.new(1,1,1)
-        distText.Size  = props.DistanceSize or 13
-        distText.Visible = false
-
-        local weapText = Drawing.new("Text")
-        weapText.Center = true; weapText.Outline = true
-        weapText.OutlineColor = Color3.new(0,0,0); weapText.Font = 2
-        weapText.Color = props.WeaponColor or Color3.new(1,1,1)
-        weapText.Size  = props.WeaponSize or 13
-        weapText.Visible = false
-
-        objects[player] = { bg = bg, fill = fill, uig = uig,
-                            distText = distText, weapText = weapText,
-                            _lastW = nil }
+    for _, drawing in pairs(self.Drawings) do
+        if drawing.Remove then drawing:Remove() end
     end
-    local function removeFor(player)
-        local b = objects[player]
-        if not b then return end
-        b.bg:Destroy(); b.fill:Destroy()
-        safeRemove(b.distText); safeRemove(b.weapText)
-        objects[player] = nil
-    end
-    ForEachTrackedPlayer(target, props, objects, createFor, removeFor)
+    self.Drawings = {}
 
-    system._render = function(self)
-        local worldCam = Camera.CFrame.Position
-        for player, b in pairs(objects) do
-            local ok, pos, size, hum, refs = pcall(function()
-                if not ShouldRenderPlayer(player, props) then return false end
-                local r = GetPlayerRefs(player)
-                if not r or not r.humanoid or r.humanoid.Health <= 0 then return false end
-                local p, s, on = GetCharacterBox(player)
-                if not on then return false end
-                return p, s, r.humanoid, r
-            end)
-            if ok and pos ~= false and size then
-                local barW = props.BarWidth or 4
-                local off  = props.Offset or 6
-                local bx   = pos.X - off - barW
-                local by   = pos.Y
-                local bh   = size.Y
-                local maxH = hum.MaxHealth > 0 and hum.MaxHealth or 100
-                local frac = math.clamp(hum.Health / maxH, 0, 1)
-                local barH = bh * frac
-
-                b.bg.Position   = UDim2.fromOffset(bx - 1, by - 1)
-                b.bg.Size       = UDim2.fromOffset(barW + 2, bh + 2)
-                b.bg.Visible    = true
-                b.fill.Position = UDim2.fromOffset(bx, by + (bh - barH))
-                b.fill.Size     = UDim2.fromOffset(barW, barH)
-                b.fill.Visible  = true
-                b.uig.Enabled   = props.Gradient ~= false
-
-                if props.ShowDistance then
-                    local cam = isSubject(player) and player:CameraPosition() or worldCam
-                    local d = refs.primary
-                        and math.floor((cam - refs.primary.Position).Magnitude) or 0
-                    b.distText.Text     = tostring(d) .. "m"
-                    b.distText.Size     = props.DistanceSize or 13
-                    b.distText.Position = Vector2.new(pos.X + size.X/2, pos.Y + size.Y + 2)
-                    b.distText.Visible  = true
-                else
-                    b.distText.Visible = false
-                end
-
-                if props.ShowWeapon then
-                    local wn = GetWeaponName(player, refs.character, props.WeaponPath)
-                    if wn ~= b._lastW then b.weapText.Text = "[" .. wn .. "]"; b._lastW = wn end
-                    local yOff = props.ShowDistance and 16 or 2
-                    b.weapText.Size     = props.WeaponSize or 13
-                    b.weapText.Position = Vector2.new(pos.X + size.X/2, pos.Y + size.Y + yOff)
-                    b.weapText.Visible  = true
-                else
-                    b.weapText.Visible = false
-                end
-            else
-                b.bg.Visible = false; b.fill.Visible = false
-                b.distText.Visible = false; b.weapText.Visible = false
-            end
-        end
+    for _, instance in pairs(self.Instances) do
+        if instance.Destroy then instance:Destroy() end
     end
-
-    system.UpdateVisible = function(self, s)
-        props.Visible = s
-        if not s then
-            for _, b in pairs(objects) do
-                b.bg.Visible = false; b.fill.Visible = false
-                b.distText.Visible = false; b.weapText.Visible = false
-            end
-        end
-    end
-    system.UpdateGradientColors = function(self, c)
-        props.GradientColors = c
-        local seq = buildSequence(c)
-        for _, b in pairs(objects) do b.uig.Color = seq end
-    end
-    system.UpdateGradient = function(self, s) props.Gradient = s end
-    system.UpdateBarTransparency = function(self, a) props.BarTransparency = a end
-    system.UpdateBackgroundAlpha = function(self, a) props.BackgroundAlpha = a end
-    system.UpdateBackgroundColor = function(self, c) props.BackgroundColor = c end
-    system.UpdateBarWidth        = function(self, w) props.BarWidth = w end
-    system.UpdateTeamCheck       = function(self, s) props.IgnoreTeammates = s end
-    system.UpdateTeammatesOnly   = function(self, s) props.TeammatesOnly = s end
-    system.Destroy = function(self)
-        for p in pairs(objects) do removeFor(p) end
-        self._destroyed = true
-    end
-    system.Remove = function(self) self:Destroy() end
-    return RegisterSystem(system)
+    self.Instances = {}
 end
 
---============================================================
--- MakeHighlight
---============================================================
-function DrawingLibrary:MakeHighlight(targetOrProperties, properties)
-    if type(targetOrProperties) == "table" and not properties then
-        local p = targetOrProperties
-        local hl = Instance.new("Highlight")
-        hl.Adornee             = p.Adornee
-        hl.Parent              = p.Parent or getRoot()
-        hl.FillColor           = p.FillColor or Color3.new(1,1,1)
-        hl.OutlineColor        = p.OutlineColor or Color3.new(1,1,1)
-        hl.FillTransparency    = p.FillTransparency or 0.5
-        hl.OutlineTransparency = p.OutlineTransparency or 0
-        hl.DepthMode           = p.DepthMode or Enum.HighlightDepthMode.AlwaysOnTop
-        hl.Enabled             = p.Enabled ~= false
-        return RegisterSystem({
-            _enabled = false, _destroyed = false,
-            Object = hl,
-            Destroy = function(self) if self.Object then self.Object:Destroy() end; self._destroyed = true end,
-            Remove  = function(self) self:Destroy() end,
+local function CreateDynamicESP(library, target, drawingType, properties)
+    local isAll = (string.lower(target) == "all")
+    local specificPlayer = not isAll and Players:FindFirstChild(target) or nil
+
+    local espObjects = {}
+    local connections = {}
+
+    local function CreateDrawing()
+        if drawingType == "Box" then
+            local obj = Drawing.new("Square")
+            obj.Color        = properties.Color        or Color3.new(1, 1, 1)
+            obj.Thickness    = properties.Thickness    or 1
+            obj.Transparency = properties.Transparency or 1
+            obj.Filled       = false
+            return obj
+        elseif drawingType == "Text" then
+            local obj = Drawing.new("Text")
+            obj.Color        = properties.Color        or Color3.new(1, 1, 1)
+            obj.Size         = properties.Size         or 16
+            obj.Center       = properties.Center       ~= nil and properties.Center or true
+            obj.Outline      = properties.Outline      ~= nil and properties.Outline or true
+            obj.OutlineColor = properties.OutlineColor or Color3.new(0, 0, 0)
+            obj.Font         = properties.Font         or 2
+            return obj
+        elseif drawingType == "Line" then
+            local obj = Drawing.new("Line")
+            obj.Color        = properties.Color        or Color3.new(1, 1, 1)
+            obj.Thickness    = properties.Thickness    or 1
+            obj.Transparency = properties.Transparency or 1
+            return obj
+        end
+    end
+
+    local function SetupPlayer(player)
+        if player == LocalPlayer and not properties.ShowLocal then return end
+        if not espObjects[player] then
+            espObjects[player] = CreateDrawing()
+        end
+    end
+
+    local function RemovePlayer(player)
+        if espObjects[player] then
+            espObjects[player]:Remove()
+            espObjects[player] = nil
+        end
+    end
+
+    if isAll then
+        for _, p in ipairs(Players:GetPlayers()) do SetupPlayer(p) end
+        local jc = Players.PlayerAdded:Connect(SetupPlayer)
+        local lc = Players.PlayerRemoving:Connect(RemovePlayer)
+        table.insert(connections, jc); table.insert(library.ESPConnections, jc)
+        table.insert(connections, lc); table.insert(library.ESPConnections, lc)
+    elseif specificPlayer then
+        SetupPlayer(specificPlayer)
+    end
+    TrackSubjects(library, target, properties, SetupPlayer)
+
+    local renderConn = RunService.RenderStepped:Connect(function()
+        for player, obj in pairs(espObjects) do
+            if not properties.Visible then obj.Visible = false continue end
+            if SubjectHidden(player) then obj.Visible = false continue end
+
+            if properties.TeammatesOnly
+                and not (player.Team ~= nil and player.Team == LocalPlayer.Team)
+            then obj.Visible = false continue end
+
+            if properties.IgnoreTeammates
+                and player.Team == LocalPlayer.Team
+                and player.Team ~= nil
+            then obj.Visible = false continue end
+
+            if not player or not player.Parent or not player.Character then
+                obj.Visible = false continue
+            end
+
+            local character = player.Character
+            local humanoid  = character:FindFirstChild("Humanoid")
+            if not humanoid or humanoid.Health <= 0 then obj.Visible = false continue end
+
+            -- visibility check
+            local vis = true
+            if properties.VisibilityFn then
+                vis = properties.VisibilityFn(player)
+                if properties.VisibleOnly and not vis then obj.Visible = false continue end
+                if properties.HiddenOnly  and vis     then obj.Visible = false continue end
+            end
+
+            local pos, size, onScreen = GetCharacterBox(character, player)
+            if not onScreen then obj.Visible = false continue end
+
+            local color = properties.Color or Color3.new(1, 1, 1)
+            if properties.VisibilityFn and properties.UseHiddenColor and not vis then
+                color = properties.HiddenColor or Color3.fromRGB(255, 60, 60)
+            end
+
+            if drawingType == "Box" then
+                obj.Size     = size
+                obj.Position = pos
+                obj.Color    = color
+                obj.Visible  = true
+
+            elseif drawingType == "Text" then
+                obj.Position = Vector2.new(pos.X + size.X / 2, pos.Y - obj.Size - 2)
+
+                local textContent = properties.Text or "Name"
+                local finalStr    = ""
+                local pathVal     = nil
+
+                if properties.Path then
+                    if typeof(properties.Path) == "Instance" then
+                        pathVal = properties.Path:IsA("ValueBase") and properties.Path.Value or properties.Path.Name
+                    elseif type(properties.Path) == "string" then
+                        pathVal = player:GetAttribute(properties.Path)
+                        if pathVal == nil and character then pathVal = character:GetAttribute(properties.Path) end
+                        if pathVal == nil then
+                            local child = player:FindFirstChild(properties.Path)
+                                or (character and character:FindFirstChild(properties.Path))
+                            if child and child:IsA("ValueBase") then pathVal = child.Value end
+                        end
+                    end
+                end
+
+                if type(textContent) == "function" then
+                    finalStr = textContent(player, pathVal) or ""
+                elseif type(textContent) == "string" then
+                    if string.find(textContent, "[health]", 1, true) then
+                        finalStr = string.gsub(textContent, "%[health%]", tostring(math.floor(humanoid.Health)))
+                    elseif string.lower(textContent) == "health" then
+                        finalStr = "HP: " .. tostring(math.floor(humanoid.Health))
+                    else
+                        finalStr = textContent
+                    end
+                    if pathVal ~= nil then
+                        if string.find(finalStr, "{value}", 1, true) then
+                            finalStr = string.gsub(finalStr, "{value}", tostring(pathVal))
+                        else
+                            finalStr = finalStr .. tostring(pathVal)
+                        end
+                    end
+                else
+                    finalStr = tostring(textContent)
+                end
+
+                obj.Text    = finalStr
+                obj.Color   = color
+                obj.Visible = true
+
+            elseif drawingType == "Line" then
+                local viewport = Camera.ViewportSize
+                obj.From    = isSubject(player) and player:Origin()
+                    or properties.From or Vector2.new(viewport.X / 2, viewport.Y)
+                obj.To      = Vector2.new(pos.X + size.X / 2, pos.Y + size.Y)
+                obj.Color   = color
+                obj.Visible = true
+            end
+        end
+    end)
+    table.insert(connections, renderConn)
+    table.insert(library.ESPConnections, renderConn)
+
+    local wrapper = {
+        Objects = espObjects,
+        UpdateVisible = function(self, state)
+            properties.Visible = state
+            if not state then
+                for _, obj in pairs(self.Objects) do obj.Visible = false end
+            end
+        end,
+        UpdateTeamCheck = function(self, state)
+            properties.IgnoreTeammates = state
+            for player, obj in pairs(self.Objects) do
+                if state and player.Team == LocalPlayer.Team and player.Team ~= nil then
+                    obj.Visible = false
+                else
+                    obj.Visible = properties.Visible
+                end
+            end
+        end,
+        UpdateColor = function(self, newColor)
+            properties.Color = newColor
+            for _, obj in pairs(self.Objects) do obj.Color = newColor end
+        end,
+        UpdateText = function(self, newText)
+            properties.Text = newText
+        end,
+        UpdateFont = function(self, font)
+            properties.Font = font
+            for _, obj in pairs(self.Objects) do obj.Font = font end
+        end,
+        UpdateTeammatesOnly = function(self, state)
+            properties.TeammatesOnly = state
+        end,
+        UpdateSize = function(self, newSize)
+            properties.Size = newSize
+            for _, obj in pairs(self.Objects) do if obj.Size then obj.Size = newSize end end
+        end,
+        UpdateVisibilityFn    = function(self, fn) properties.VisibilityFn = fn end,
+        UpdateVisibleOnly     = function(self, s)  properties.VisibleOnly  = s end,
+        UpdateHiddenOnly      = function(self, s)  properties.HiddenOnly   = s end,
+        UpdateHiddenColor     = function(self, c)  properties.HiddenColor  = c end,
+        UpdateUseHiddenColor  = function(self, s)  properties.UseHiddenColor = s end,
+        Remove = function(self)
+            for _, conn in pairs(connections) do if conn.Disconnect then conn:Disconnect() end end
+            for _, obj in pairs(self.Objects) do obj:Remove() end
+            self.Objects = {}
+        end,
+    }
+    return AddDrawing(wrapper)
+end
+
+local DARK = Color3.fromRGB(0, 0, 0)
+
+local function newFilledRect()
+    local sq = Drawing.new("Square")
+    sq.Filled    = true
+    sq.Thickness = 1
+    sq.Visible   = false
+    return sq
+end
+
+local function rectDraw(pool, index, at, size, color)
+    local piece = pool[index]
+    if not piece then
+        piece = newFilledRect()
+        pool[index] = piece
+    end
+    piece.Position = at
+    piece.Size     = size
+    piece.Color    = color
+    piece.Visible  = true
+    return index + 1
+end
+
+local function hidePool(pool, from)
+    for i = from, #pool do pool[i].Visible = false end
+end
+
+local function drawBoxPieces(bars, outlines, x1, y1, x2, y2, color, thick, outlineColor, style)
+    local w, h = x2 - x1, y2 - y1
+    local i, o = 1, 1
+    local oc = outlineColor or DARK
+
+    if style == "Corner" or style == "Bracket" then
+        local tall = style == "Bracket"
+        local lx   = math.max(1, math.floor(w * 0.28))
+        local ly   = tall and h or math.max(1, math.floor(h * 0.28))
+
+        o = rectDraw(outlines, o, Vector2.new(x1-1, y1-1),          Vector2.new(lx+2, thick+2), oc)
+        o = rectDraw(outlines, o, Vector2.new(x2-lx-1, y1-1),       Vector2.new(lx+2, thick+2), oc)
+        o = rectDraw(outlines, o, Vector2.new(x1-1, y2-thick-1),     Vector2.new(lx+2, thick+2), oc)
+        o = rectDraw(outlines, o, Vector2.new(x2-lx-1, y2-thick-1), Vector2.new(lx+2, thick+2), oc)
+        o = rectDraw(outlines, o, Vector2.new(x1-1, y1-1),           Vector2.new(thick+2, ly+2), oc)
+        o = rectDraw(outlines, o, Vector2.new(x2-thick-1, y1-1),     Vector2.new(thick+2, ly+2), oc)
+
+        i = rectDraw(bars, i, Vector2.new(x1,      y1),          Vector2.new(lx,    thick), color)
+        i = rectDraw(bars, i, Vector2.new(x2-lx,   y1),          Vector2.new(lx,    thick), color)
+        i = rectDraw(bars, i, Vector2.new(x1,      y2-thick),    Vector2.new(lx,    thick), color)
+        i = rectDraw(bars, i, Vector2.new(x2-lx,   y2-thick),    Vector2.new(lx,    thick), color)
+        i = rectDraw(bars, i, Vector2.new(x1,      y1),          Vector2.new(thick, ly),    color)
+        i = rectDraw(bars, i, Vector2.new(x2-thick,y1),          Vector2.new(thick, ly),    color)
+
+        if not tall then
+            o = rectDraw(outlines, o, Vector2.new(x1-1,      y2-ly-1),    Vector2.new(thick+2, ly+2), oc)
+            o = rectDraw(outlines, o, Vector2.new(x2-thick-1,y2-ly-1),    Vector2.new(thick+2, ly+2), oc)
+            i = rectDraw(bars, i, Vector2.new(x1,      y2-ly),  Vector2.new(thick, ly), color)
+            i = rectDraw(bars, i, Vector2.new(x2-thick,y2-ly),  Vector2.new(thick, ly), color)
+        end
+    else
+        o = rectDraw(outlines, o, Vector2.new(x1-1, y1-1),          Vector2.new(w+2,     thick+2), oc)
+        o = rectDraw(outlines, o, Vector2.new(x1-1, y2-thick-1),    Vector2.new(w+2,     thick+2), oc)
+        o = rectDraw(outlines, o, Vector2.new(x1-1, y1-1),          Vector2.new(thick+2, h+2),     oc)
+        o = rectDraw(outlines, o, Vector2.new(x2-thick-1, y1-1),    Vector2.new(thick+2, h+2),     oc)
+
+        i = rectDraw(bars, i, Vector2.new(x1,      y1),       Vector2.new(w,     thick), color)
+        i = rectDraw(bars, i, Vector2.new(x1,      y2-thick), Vector2.new(w,     thick), color)
+        i = rectDraw(bars, i, Vector2.new(x1,      y1),       Vector2.new(thick, h),     color)
+        i = rectDraw(bars, i, Vector2.new(x2-thick,y1),       Vector2.new(thick, h),     color)
+    end
+
+    hidePool(bars,    i)
+    hidePool(outlines,o)
+end
+
+local function CreateBoxObjects(properties)
+    local defaultColors = properties.GradientColors or {
+        Color3.fromRGB(255, 0, 0),
+        Color3.fromRGB(0, 255, 0),
+        Color3.fromRGB(0, 0, 255),
+    }
+
+    local frame = Instance.new("Frame")
+    frame.BorderSizePixel        = 0
+    frame.BackgroundColor3       = Color3.new(1, 1, 1)
+    frame.BackgroundTransparency = properties.FillTransparency ~= nil
+        and properties.FillTransparency or 0.5
+    frame.Visible                = false
+    frame.ZIndex                 = 2
+    frame.Parent                 = _gradGui
+
+    local uig = Instance.new("UIGradient")
+    uig.Color    = buildSequence(defaultColors)
+    uig.Rotation = properties.GradientRotation or 0
+    uig.Parent   = frame
+
+    return {
+        bars       = {},
+        outlines   = {},
+        frame      = frame,
+        uig        = uig,
+        colors     = defaultColors,
+        spin       = 0,
+    }
+end
+
+function DrawingLibrary:MakeBox(targetOrProperties, properties)
+    if type(targetOrProperties) == "table" then
+        properties = targetOrProperties
+        local box = Drawing.new("Square")
+        box.Visible      = properties.Visible      or false
+        box.Color        = properties.Color        or Color3.new(1, 1, 1)
+        box.Thickness    = properties.Thickness    or 1
+        box.Transparency = properties.Transparency or 1
+        box.Filled       = properties.Filled       or false
+        box.Position     = properties.Position     or Vector2.new(0, 0)
+        box.Size         = properties.Size         or Vector2.new(100, 100)
+        return AddDrawing({
+            Object             = box,
+            UpdateVisible      = function(self, state) self.Object.Visible = state end,
+            UpdateColor        = function(self, color) self.Object.Color = color end,
+            UpdateOutlineColor = function(self, color) properties.BorderColor = color end,
+            Remove             = function(self)        self.Object:Remove() end,
         })
     end
 
     if type(targetOrProperties) ~= "string" then return end
-    local target = targetOrProperties
-    local props  = properties or {}
-    local highlights = {}
-    local conns      = {}
-    local system     = CreateSystem(props)
+    properties = properties or {}
 
-    local function setupHighlight(player)
-        if player == LocalPlayer and not props.ShowLocal then return end
-        local function onChar(char)
-            if highlights[player] then highlights[player]:Destroy() end
-            local hl = Instance.new("Highlight")
-            hl.Adornee             = char
-            hl.Parent              = props.Parent or getRoot()
-            hl.FillColor           = props.FillColor or Color3.new(1,1,1)
-            hl.OutlineColor        = props.OutlineColor or Color3.new(1,1,1)
-            hl.FillTransparency    = props.FillTransparency or 0.5
-            hl.OutlineTransparency = props.OutlineTransparency or 0
-            hl.DepthMode           = props.DepthMode or Enum.HighlightDepthMode.AlwaysOnTop
-            hl.Enabled             = props.Enabled ~= false
-            highlights[player]     = hl
+    local isAll          = (string.lower(targetOrProperties) == "all")
+    local specificPlayer = not isAll and Players:FindFirstChild(targetOrProperties) or nil
+
+    local espObjects  = {}
+    local connections = {}
+    local rotAngle    = 0
+
+    local function SetupPlayer(player)
+        if player == LocalPlayer and not properties.ShowLocal then return end
+        if not espObjects[player] then
+            espObjects[player] = CreateBoxObjects(properties)
         end
-        if player.Character then onChar(player.Character) end
-        table.insert(conns, player.CharacterAdded:Connect(onChar))
     end
 
-    local lower = string.lower(target)
-    if lower == "all" then
-        for _, p in ipairs(Players:GetPlayers()) do setupHighlight(p) end
-        table.insert(conns, Players.PlayerAdded:Connect(setupHighlight))
-    elseif lower ~= "preview" then
-        local p = Players:FindFirstChild(target)
-        if p then setupHighlight(p) end
+    local function RemovePlayer(player)
+        local obj = espObjects[player]
+        if not obj then return end
+        for _, p in ipairs(obj.bars)     do p:Remove() end
+        for _, p in ipairs(obj.outlines) do p:Remove() end
+        obj.frame:Destroy()
+        espObjects[player] = nil
     end
-    TrackSubjects(DrawingLibrary, target, props, setupHighlight)
 
-    system._render = function(self)
-        for player, hl in pairs(highlights) do
-            if hl.Parent then
-                local enabled = props.Enabled ~= false
-                if props.IgnoreTeammates and player.Team ~= nil
-                   and player.Team == LocalPlayer.Team then enabled = false end
-                if props.TeamColors then
-                    local team  = player.Team
-                    local color = (team and props.TeamColors[team.Name])
-                        or props.TeamColors.Default or Color3.new(1,1,1)
-                    hl.FillColor    = color
-                    hl.OutlineColor = color
+    if isAll then
+        for _, p in ipairs(Players:GetPlayers()) do SetupPlayer(p) end
+        local jc = Players.PlayerAdded:Connect(SetupPlayer)
+        local lc = Players.PlayerRemoving:Connect(RemovePlayer)
+        table.insert(connections, jc); table.insert(self.ESPConnections, jc)
+        table.insert(connections, lc); table.insert(self.ESPConnections, lc)
+    elseif specificPlayer then
+        SetupPlayer(specificPlayer)
+    end
+    TrackSubjects(self, targetOrProperties, properties, SetupPlayer)
+
+    local renderConn = RunService.RenderStepped:Connect(function(dt)
+        rotAngle = (rotAngle + dt * (properties.GradientSpeed or 90)) % 360
+
+        for player, obj in pairs(espObjects) do
+            local function hideAll()
+                hidePool(obj.bars,    1)
+                hidePool(obj.outlines,1)
+                obj.frame.Visible = false
+            end
+
+            if not properties.Visible then hideAll() continue end
+            if SubjectHidden(player) then hideAll() continue end
+
+            if properties.TeammatesOnly
+                and not (player.Team ~= nil and player.Team == LocalPlayer.Team)
+            then hideAll() continue end
+
+            if properties.IgnoreTeammates
+                and player.Team == LocalPlayer.Team
+                and player.Team ~= nil
+            then hideAll() continue end
+
+            if not player or not player.Parent or not player.Character then
+                hideAll() continue
+            end
+
+            local character = player.Character
+            local humanoid  = character:FindFirstChild("Humanoid")
+            if not humanoid or humanoid.Health <= 0 then hideAll() continue end
+
+            if properties.MaxDistance then
+                local root = character:FindFirstChild("HumanoidRootPart")
+                if root and (Camera.CFrame.Position - root.Position).Magnitude > properties.MaxDistance then
+                    hideAll() continue
                 end
-                hl.Enabled = enabled
+            end
+
+            -- visibility check
+            local vis = true
+            if properties.VisibilityFn then
+                vis = properties.VisibilityFn(player)
+                if properties.VisibleOnly and not vis then hideAll() continue end
+                if properties.HiddenOnly  and vis     then hideAll() continue end
+            end
+
+            local pos, size, onScreen = GetCharacterBox(character, player)
+            if not onScreen then hideAll() continue end
+
+            local color = properties.Color or Color3.new(1, 1, 1)
+            if properties.VisibilityFn and properties.UseHiddenColor and not vis then
+                color = properties.HiddenColor or Color3.fromRGB(255, 60, 60)
+            end
+            local thick = properties.Thickness or 1
+            local style = properties.BoxStyle or "Default"
+            local outlineColor = properties.BorderColor or DARK
+            local x1 = math.floor(pos.X)
+            local y1 = math.floor(pos.Y)
+            local x2 = math.floor(pos.X + size.X)
+            local y2 = math.floor(pos.Y + size.Y)
+
+            drawBoxPieces(obj.bars, obj.outlines, x1, y1, x2, y2, color, thick, outlineColor, style)
+
+            local gradEnabled = properties.Gradient ~= false
+            obj.frame.Position = UDim2.fromOffset(pos.X, pos.Y)
+            obj.frame.Size     = UDim2.fromOffset(size.X, size.Y)
+            obj.frame.BackgroundTransparency = properties.FillTransparency ~= nil
+                and properties.FillTransparency or 0.5
+            obj.frame.Visible  = gradEnabled and (properties.Fill ~= false)
+
+            obj.uig.Enabled = gradEnabled
+
+            if gradEnabled and properties.GradientSpin ~= false then
+                obj.uig.Rotation = rotAngle % 360
+            end
+
+            if properties.GradientColors then
+                obj.uig.Color = buildSequence(properties.GradientColors)
             end
         end
-    end
+    end)
+    table.insert(connections, renderConn)
+    table.insert(self.ESPConnections, renderConn)
 
-    system.UpdateVisible   = function(self, s) props.Enabled = s end
-    system.UpdateColor     = function(self, c) props.FillColor = c end
-    system.UpdateTeamCheck = function(self, s) props.IgnoreTeammates = s end
-    system.Destroy = function(self)
-        for _, c in ipairs(conns) do safeDisconnect(c) end
-        for _, hl in pairs(highlights) do if hl.Parent then hl:Destroy() end end
-        highlights = {}
-        self._destroyed = true
-    end
-    system.Remove = function(self) self:Destroy() end
-    return RegisterSystem(system)
+    local wrapper = {
+        Objects = espObjects,
+
+        UpdateVisible = function(self, state)
+            properties.Visible = state
+            if not state then
+                for _, obj in pairs(self.Objects) do
+                    for _, bar in ipairs(obj.bars) do bar.Visible = false end
+                    for _, outline in ipairs(obj.outlines) do outline.Visible = false end
+                    obj.frame.Visible = false
+                end
+            end
+        end,
+
+        UpdateColor = function(self, newColor)
+            properties.Color = newColor
+        end,
+
+        UpdateThickness = function(self, thickness)
+            properties.Thickness = thickness
+        end,
+
+        UpdateFillTransparency = function(self, alpha)
+            properties.FillTransparency = alpha
+            for _, obj in pairs(self.Objects) do
+                obj.frame.BackgroundTransparency = alpha
+            end
+        end,
+
+        UpdateGradientColors = function(self, colors)
+            properties.GradientColors = colors
+            local seq = buildSequence(colors)
+            for _, obj in pairs(self.Objects) do obj.uig.Color = seq end
+        end,
+
+        UpdateGradientColor = function(self, index, newColor)
+            local base = properties.GradientColors or {
+                Color3.fromRGB(255, 0, 0),
+                Color3.fromRGB(0, 255, 0),
+                Color3.fromRGB(0, 0, 255),
+            }
+            local newColors, seq = patchColor(base, index, newColor)
+            properties.GradientColors = newColors
+            for _, obj in pairs(self.Objects) do obj.uig.Color = seq end
+        end,
+
+        UpdateGradientSpeed = function(self, speed)
+            properties.GradientSpeed = speed
+        end,
+
+        UpdateTeammatesOnly = function(self, state)
+            properties.TeammatesOnly = state
+        end,
+
+        UpdateGradientSpin = function(self, state)
+            properties.GradientSpin = state
+        end,
+
+        UpdateBoxStyle = function(self, style)
+            properties.BoxStyle = style
+        end,
+
+        UpdateGradient = function(self, state)
+            properties.Gradient = state
+            for _, obj in pairs(self.Objects) do
+                obj.uig.Enabled   = state
+                obj.frame.Visible = state and (properties.Fill ~= false)
+            end
+        end,
+
+        UpdateFill = function(self, state)
+            properties.Fill = state
+            if not state then
+                for _, obj in pairs(self.Objects) do obj.frame.Visible = false end
+            end
+        end,
+
+        UpdateOutlineColor = function(self, color)
+            properties.BorderColor = color
+        end,
+
+        UpdateTeamCheck = function(self, state)
+            properties.IgnoreTeammates = state
+        end,
+
+        UpdateMaxDistance = function(self, dist)
+            properties.MaxDistance = dist
+        end,
+
+        -- visibility / hidden-color API
+        UpdateVisibilityFn    = function(self, fn) properties.VisibilityFn = fn end,
+        UpdateVisibleOnly     = function(self, s)  properties.VisibleOnly  = s end,
+        UpdateHiddenOnly      = function(self, s)  properties.HiddenOnly   = s end,
+        UpdateHiddenColor     = function(self, c)  properties.HiddenColor  = c end,
+        UpdateUseHiddenColor  = function(self, s)  properties.UseHiddenColor = s end,
+
+        Remove = function(self)
+            for _, conn in pairs(connections) do
+                if conn.Disconnect then conn:Disconnect() end
+            end
+            for player, _ in pairs(self.Objects) do RemovePlayer(player) end
+            self.Objects = {}
+        end,
+    }
+    return AddDrawing(wrapper)
 end
 
---============================================================
--- MakeChams  (full occlusion: shows through walls via AlwaysOnTop highlight)
---============================================================
-function DrawingLibrary:MakeChams(target, properties)
-    if type(target) ~= "string" then return end
-    local props = properties or {}
-    local system = CreateSystem(props)
-    local hlList = {}
-    local conns = {}
+function DrawingLibrary:MakeText(targetOrProperties, properties)
+    if type(targetOrProperties) == "table" then
+        properties = targetOrProperties
+        local textObj = Drawing.new("Text")
+        textObj.Visible      = properties.Visible      or false
+        textObj.Color        = properties.Color        or Color3.new(1, 1, 1)
+        textObj.Text         = properties.Text         or "Text"
+        textObj.Size         = properties.Size         or 16
+        textObj.Center       = properties.Center       ~= nil and properties.Center or true
+        textObj.Outline      = properties.Outline      ~= nil and properties.Outline or true
+        textObj.OutlineColor = properties.OutlineColor or Color3.new(0, 0, 0)
+        textObj.Position     = properties.Position     or Vector2.new(0, 0)
+        textObj.Font         = properties.Font         or 2
+        return AddDrawing({
+            Object          = textObj,
+            UpdateText      = function(self, v) self.Object.Text     = tostring(v) end,
+            UpdateSize      = function(self, v) self.Object.Size     = v end,
+            UpdateFont      = function(self, v) self.Object.Font     = v end,
+            UpdatePosition  = function(self, v) self.Object.Position = v end,
+            UpdateColor     = function(self, v) self.Object.Color    = v end,
+            UpdateOutlineColor = function(self, v) self.Object.OutlineColor = v end,
+            UpdateVisible   = function(self, v) self.Object.Visible  = v end,
+            Remove          = function(self)    self.Object:Remove() end,
+        })
+    elseif type(targetOrProperties) == "string" then
+        return CreateDynamicESP(self, targetOrProperties, "Text", properties or {})
+    end
+end
 
-    local function createFor(player)
-        if player == LocalPlayer and not props.ShowLocal then return end
-        if hlList[player] then return end
+function DrawingLibrary:MakeName(targetOrProperties, properties)
+    properties = properties or {}
+    if type(targetOrProperties) == "string" then
+        properties.Text = function(player) return player.Name end
+    end
+    return self:MakeText(targetOrProperties, properties)
+end
 
-        local function build(char)
-            if hlList[player] then hlList[player]:Destroy() end
-            local hl = Instance.new("Highlight")
-            hl.Adornee             = char
-            hl.Parent              = props.Parent or getRoot()
-            hl.FillColor           = props.Color or Color3.fromRGB(255,125,247)
-            hl.OutlineColor        = props.OutlineColor or props.Color or Color3.fromRGB(255,125,247)
-            hl.FillTransparency    = props.FillTransparency or 0.4
-            hl.OutlineTransparency = props.OutlineTransparency or 0
-            hl.DepthMode           = Enum.HighlightDepthMode.AlwaysOnTop   -- ← shows through walls
-            hl.Enabled             = props.Visible ~= false
-            hlList[player] = hl
+function DrawingLibrary:MakeLine(targetOrProperties, properties)
+    if type(targetOrProperties) == "table" then
+        properties = targetOrProperties
+        local line = Drawing.new("Line")
+        line.Visible      = properties.Visible      or false
+        line.Color        = properties.Color        or Color3.new(1, 1, 1)
+        line.Thickness    = properties.Thickness    or 1
+        line.Transparency = properties.Transparency or 1
+        line.From         = properties.From         or Vector2.new(0, 0)
+        line.To           = properties.To           or Vector2.new(100, 100)
+        properties.OutlineColor = properties.OutlineColor or Color3.new(0, 0, 0)
+        return AddDrawing({
+            Object        = line,
+            UpdateVisible = function(self, state) self.Object.Visible = state end,
+            UpdateColor   = function(self, color) self.Object.Color = color end,
+            UpdateOutlineColor = function(self, color) properties.OutlineColor = color end,
+            Remove        = function(self)        self.Object:Remove() end,
+        })
+    elseif type(targetOrProperties) == "string" then
+        return CreateDynamicESP(self, targetOrProperties, "Line", properties or {})
+    end
+end
+
+function DrawingLibrary:MakeHighlight(targetOrProperties, properties)
+    if type(targetOrProperties) == "table" then
+        properties = targetOrProperties
+        local hl = Instance.new("Highlight")
+        hl.Adornee            = properties.Adornee            or nil
+        hl.Parent             = properties.Parent             or game:GetService("CoreGui")
+        hl.FillColor          = properties.FillColor          or Color3.new(1, 1, 1)
+        hl.OutlineColor       = properties.OutlineColor       or Color3.new(1, 1, 1)
+        hl.FillTransparency   = properties.FillTransparency   or 0.5
+        hl.OutlineTransparency = properties.OutlineTransparency or 0
+        hl.DepthMode          = properties.DepthMode          or Enum.HighlightDepthMode.AlwaysOnTop
+        hl.Enabled            = properties.Enabled == nil and true or properties.Enabled
+        return AddInstance({ Object = hl, Remove = function(self) self.Object:Destroy() end })
+    elseif type(targetOrProperties) == "string" then
+        local target     = targetOrProperties
+        properties       = properties or {}
+        local isAll      = (string.lower(target) == "all")
+        local highlights = {}
+        local connections = {}
+
+        local function SetupHighlight(player)
+            if player == LocalPlayer and not properties.ShowLocal then return end
+            local function onCharAdded(char)
+                local hl = Instance.new("Highlight")
+                hl.Adornee             = char
+                hl.Parent              = properties.Parent             or game:GetService("CoreGui")
+                hl.FillColor           = properties.FillColor          or Color3.new(1, 1, 1)
+                hl.OutlineColor        = properties.OutlineColor       or Color3.new(1, 1, 1)
+                hl.FillTransparency    = properties.FillTransparency   or 0.5
+                hl.OutlineTransparency = properties.OutlineTransparency or 0
+                hl.DepthMode           = properties.DepthMode          or Enum.HighlightDepthMode.AlwaysOnTop
+                hl.Enabled             = properties.Enabled == nil and true or properties.Enabled
+                highlights[player]     = hl
+            end
+            if player.Character then onCharAdded(player.Character) end
+            local conn = player.CharacterAdded:Connect(onCharAdded)
+            table.insert(connections, conn)
+            table.insert(self.ESPConnections, conn)
         end
-        if player.Character then build(player.Character) end
-        table.insert(conns, player.CharacterAdded:Connect(build))
-    end
 
-    local function removeFor(player)
-        local hl = hlList[player]
-        if hl then hl:Destroy(); hlList[player] = nil end
-    end
+        if isAll then
+            for _, p in ipairs(Players:GetPlayers()) do SetupHighlight(p) end
+            local jc = Players.PlayerAdded:Connect(SetupHighlight)
+            table.insert(connections, jc)
+            table.insert(self.ESPConnections, jc)
+        else
+            local sp = Players:FindFirstChild(target)
+            if sp then SetupHighlight(sp) end
+        end
 
-    ForEachTrackedPlayer(target, props, hlList, createFor, removeFor)
+        local renderConn = RunService.RenderStepped:Connect(function()
+            for player, hl in pairs(highlights) do
+                if hl and hl.Parent then
+                    local enabled = properties.Enabled == nil and true or properties.Enabled
+                    if properties.IgnoreTeammates
+                        and player.Team == LocalPlayer.Team
+                        and player.Team ~= nil
+                    then enabled = false end
 
-    system._render = function(self)
-        for player, hl in pairs(hlList) do
-            if hl.Parent then
-                local ok, want = pcall(function()
-                    if not ShouldRenderPlayer(player, props) then return false end
-                    return true
-                end)
-                hl.Enabled = ok and want or false
-                hl.FillColor    = GetRenderColor(player, props, Color3.fromRGB(255,125,247))
-                hl.OutlineColor = props.OutlineColor or props.Color or Color3.fromRGB(255,125,247)
-                if props.TeamColors then
-                    local team = player.Team
-                    local color = (team and props.TeamColors[team.Name])
-                        or props.TeamColors.Default
-                    if color then
+                    if enabled and properties.MaxDistance then
+                        local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+                        if root and (Camera.CFrame.Position - root.Position).Magnitude > properties.MaxDistance then
+                            enabled = false
+                        end
+                    end
+
+                    if enabled and properties.VisibilityFn then
+                        local vis = properties.VisibilityFn(player)
+                        if properties.VisibleOnly and not vis then enabled = false end
+                        if properties.HiddenOnly  and vis     then enabled = false end
+                    end
+
+                    if properties.TeamColors then
+                        local team  = player.Team
+                        local color = (team and properties.TeamColors[team.Name])
+                            or properties.TeamColors.Default
+                            or Color3.new(1, 1, 1)
                         hl.FillColor    = color
                         hl.OutlineColor = color
                     end
+                    hl.Enabled = enabled
                 end
             end
-        end
-    end
+        end)
+        table.insert(connections, renderConn)
+        table.insert(self.ESPConnections, renderConn)
 
-    system.UpdateVisible   = function(self, s) props.Visible = s end
-    system.UpdateColor     = function(self, c) props.Color = c end
-    system.UpdateVisibilityMode  = function(self, m) props.VisibilityMode = m end
-    system.UpdateVisibilityColor = function(self, c) props.VisibilityColor = c end
-    system.UpdateHiddenColor     = function(self, c) props.HiddenColor = c end
-    system.UpdateTeamCheck = function(self, s) props.IgnoreTeammates = s end
-    system.Destroy = function(self)
-        for _, c in ipairs(conns) do safeDisconnect(c) end
-        for _, hl in pairs(hlList) do if hl.Parent then hl:Destroy() end end
-        hlList = {}; conns = {}
-        self._destroyed = true
+        local wrapper = {
+            UpdateVisible = function(self, state)
+                properties.Enabled = state
+                for _, hl in pairs(highlights) do hl.Enabled = state end
+            end,
+            UpdateColor = function(self, newColor)
+                properties.FillColor = newColor
+                for _, hl in pairs(highlights) do hl.FillColor = newColor end
+            end,
+            UpdateOutlineColor = function(self, newColor)
+                properties.OutlineColor = newColor
+                for _, hl in pairs(highlights) do hl.OutlineColor = newColor end
+            end,
+            UpdateTeamCheck = function(self, state)
+                properties.IgnoreTeammates = state
+            end,
+            UpdateMaxDistance = function(self, dist)
+                properties.MaxDistance = dist
+            end,
+            UpdateTeamColors = function(self, colors)
+                properties.TeamColors = colors
+                for player, hl in pairs(highlights) do
+                    local team  = player.Team
+                    local color = (team and colors[team.Name]) or colors.Default or Color3.new(1, 1, 1)
+                    hl.FillColor    = color
+                    hl.OutlineColor = color
+                end
+            end,
+
+            -- new API
+            UpdateVisibilityFn = function(self, fn) properties.VisibilityFn = fn end,
+            UpdateVisibleOnly  = function(self, s)  properties.VisibleOnly  = s end,
+            UpdateHiddenOnly   = function(self, s)  properties.HiddenOnly   = s end,
+            UpdateDepthMode    = function(self, mode)
+                properties.DepthMode = mode
+                for _, hl in pairs(highlights) do
+                    if hl and hl.Parent then hl.DepthMode = mode end
+                end
+            end,
+
+            Remove = function()
+                for _, conn in pairs(connections) do if conn.Disconnect then conn:Disconnect() end end
+                for _, hl in pairs(highlights) do if hl and hl.Parent then hl:Destroy() end end
+                highlights = {}
+            end,
+        }
+        return AddInstance(wrapper)
     end
-    system.Remove = function(self) self:Destroy() end
-    return RegisterSystem(system)
 end
 
---============================================================
--- MakeCircle
---============================================================
 function DrawingLibrary:MakeCircle(properties)
-    local p = properties or {}
-    local c = Drawing.new("Circle")
-    c.Visible      = p.Visible      or false
-    c.Color        = p.Color        or Color3.new(1,1,1)
-    c.Thickness    = p.Thickness    or 1
-    c.Transparency = p.Transparency or 1
-    c.Filled       = p.Filled       or false
-    c.Position     = p.Position     or Vector2.new(0,0)
-    c.Radius       = p.Radius       or 50
-    c.NumSides     = p.NumSides     or 50
-    return RegisterSystem({
-        _enabled = false, _destroyed = false,
-        Object = c,
-        UpdateVisible = function(self, s) self.Object.Visible = s end,
-        UpdateRadius  = function(self, r) self.Object.Radius  = r end,
-        UpdateColor   = function(self, col) self.Object.Color = col end,
-        Destroy = function(self) safeRemove(self.Object); self._destroyed = true end,
-        Remove  = function(self) self:Destroy() end,
-    })
+    properties = properties or {}
+    local circle = Drawing.new("Circle")
+    circle.Visible      = properties.Visible      or false
+    circle.Color        = properties.Color        or Color3.new(1, 1, 1)
+    circle.Thickness    = properties.Thickness    or 1
+    circle.Transparency = properties.Transparency or 1
+    circle.Filled       = properties.Filled       or false
+    circle.Position     = properties.Position     or Vector2.new(0, 0)
+    circle.Radius       = properties.Radius       or 50
+    circle.NumSides     = properties.NumSides     or 50
+    return AddDrawing({ Object = circle, Remove = function(self) self.Object:Remove() end })
 end
 
---============================================================
--- MakeFov
---============================================================
 function DrawingLibrary:MakeFov(properties)
-    local props = properties or {}
-    local radius   = props.Radius or 100
-    local isMobile = UserInputService.TouchEnabled and not UserInputService.MouseEnabled
+    properties = properties or {}
 
-    local circle = Drawing.new("Circle")
-    circle.Color        = props.Color or Color3.new(1,1,1)
-    circle.Thickness    = props.Thickness or 1
-    circle.Transparency = props.Transparency or 1
-    circle.Filled       = false
-    circle.Radius       = radius
-    circle.NumSides     = props.NumSides or 64
-    circle.Visible      = props.Visible or false
+    local radius   = properties.Radius or 100
 
-    local frame = Instance.new("Frame")
-    frame.BorderSizePixel        = 0
-    frame.BackgroundColor3       = Color3.new(1,1,1)
-    frame.BackgroundTransparency = props.FillTransparency or 0.7
-    frame.Size    = UDim2.fromOffset(radius*2, radius*2)
-    frame.Visible = false
-    frame.ZIndex  = 2
-    frame.Parent  = getGradGui()
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(1, 0)
-    corner.Parent = frame
-    local uig = Instance.new("UIGradient")
-    uig.Color = buildSequence(props.GradientColors or {
-        Color3.fromRGB(255,0,0), Color3.fromRGB(0,255,0), Color3.fromRGB(0,0,255) })
-    uig.Parent = frame
+    local fovOutline = Drawing.new("Circle")
+    fovOutline.Visible      = properties.Visible or false
+    fovOutline.Color        = properties.OutlineColor or Color3.new(0, 0, 0)
+    fovOutline.Thickness    = (properties.Thickness or 1) + 2
+    fovOutline.Transparency = properties.Transparency ~= nil and properties.Transparency or 1
+    fovOutline.Filled       = false
+    fovOutline.Radius       = radius
+    fovOutline.NumSides     = properties.NumSides or 64
+    fovOutline.ZIndex       = 0
 
-    local system = CreateSystem(props)
-    local spin   = 0
+    local fovCircle = Drawing.new("Circle")
+    fovCircle.Visible      = properties.Visible      or false
+    fovCircle.Color        = properties.Color        or Color3.new(1, 1, 1)
+    fovCircle.Thickness    = properties.Thickness    or 1
+    fovCircle.Transparency = properties.Transparency ~= nil and properties.Transparency or 1
+    fovCircle.Filled       = false
+    fovCircle.Radius       = radius
+    fovCircle.NumSides     = properties.NumSides or 64
 
-    system._render = function(self, dt)
-        if not circle then return end
-        local center
-        if isMobile then
-            local vp = Camera.ViewportSize
-            center = Vector2.new(vp.X / 2, vp.Y / 2)
-        else
-            center = UserInputService:GetMouseLocation()
-        end
-        local r = circle.Radius
-        circle.Position = center
-        frame.Position  = UDim2.fromOffset(center.X - r, center.Y - r)
-        frame.Size      = UDim2.fromOffset(r*2, r*2)
-        frame.Visible   = props.Gradient ~= false and props.Fill ~= false and props.Visible
-        circle.Visible  = props.Visible
-        if props.GradientSpin ~= false and props.GradientSpeed then
-            spin = (spin + dt * props.GradientSpeed) % 360
-            uig.Rotation = spin
-        end
-    end
+    local defaultColors = properties.GradientColors or {
+        Color3.fromRGB(255, 0, 0),
+        Color3.fromRGB(0, 255, 0),
+        Color3.fromRGB(0, 0, 255),
+    }
 
-    system.Circle = circle
-    system.Frame  = frame
-    system.UpdateVisible = function(self, s) props.Visible = s; circle.Visible = s end
-    system.UpdateRadius  = function(self, r) circle.Radius = r; radius = r end
-    system.UpdateColor   = function(self, c) circle.Color  = c end
-    system.UpdateGradientColors = function(self, cols)
-        uig.Color = buildSequence(cols); props.GradientColors = cols
-    end
-    system.Destroy = function(self)
-        safeRemove(circle); if frame then frame:Destroy() end
-        self._destroyed = true
-    end
-    system.Remove = function(self) self:Destroy() end
+    local fovFrame = Instance.new("Frame")
+    fovFrame.BorderSizePixel        = 0
+    fovFrame.BackgroundColor3       = Color3.new(1, 1, 1)
+    fovFrame.BackgroundTransparency = properties.FillTransparency ~= nil
+        and properties.FillTransparency or 0.7
+    fovFrame.Size    = UDim2.fromOffset(radius * 2, radius * 2)
+    fovFrame.Visible = properties.Visible or false
+    fovFrame.ZIndex  = 2
+    fovFrame.Parent  = _gradGui
 
-    function system.GetClosestPlayer(self)
-        local closest, shortest = nil, circle.Radius
+    local uiCorner = Instance.new("UICorner")
+    uiCorner.CornerRadius = UDim.new(1, 0)
+    uiCorner.Parent       = fovFrame
+
+    local fovUIG = Instance.new("UIGradient")
+    fovUIG.Color    = buildSequence(defaultColors)
+    fovUIG.Rotation = 0
+    fovUIG.Parent   = fovFrame
+
+    local gradSpin = 0
+
+    local fovObject = {
+        Circle    = fovCircle,
+        Outline   = fovOutline,
+        Frame     = fovFrame,
+        Gradient  = fovUIG,
+        Connection = nil,
+
+        UpdateRadius = function(self, r)
+            properties.Radius   = r
+            self.Circle.Radius  = r
+            self.Outline.Radius = r
+            self.Frame.Size     = UDim2.fromOffset(r * 2, r * 2)
+        end,
+
+        UpdateVisible = function(self, state)
+            properties.Visible   = state
+            self.Circle.Visible  = state
+            self.Outline.Visible = state
+            self.Frame.Visible   = state and (properties.Fill ~= false)
+        end,
+
+        UpdateColor = function(self, color)
+            properties.Color    = color
+            self.Circle.Color   = color
+        end,
+
+        UpdateOutlineColor = function(self, color)
+            properties.OutlineColor = color
+            self.Outline.Color = color
+        end,
+
+        UpdateStickMode = function(self, mode)
+            properties.StickMode = mode
+        end,
+
+        UpdateFillTransparency = function(self, alpha)
+            properties.FillTransparency = alpha
+            self.Frame.BackgroundTransparency = alpha
+        end,
+
+        UpdateGradientColors = function(self, colors)
+            properties.GradientColors = colors
+            self.Gradient.Color = buildSequence(colors)
+        end,
+
+        UpdateGradientColor = function(self, index, newColor)
+            local base = properties.GradientColors or {
+                Color3.fromRGB(255, 0,   0),
+                Color3.fromRGB(0,   255, 0),
+                Color3.fromRGB(0,   0, 255),
+            }
+            local newColors, seq = patchColor(base, index, newColor)
+            properties.GradientColors = newColors
+            self.Gradient.Color = seq
+        end,
+
+        UpdateGradientSpeed = function(self, speed)
+            properties.GradientSpeed = speed
+        end,
+
+        UpdateGradient = function(self, state)
+            properties.Gradient        = state
+            self.Gradient.Enabled      = state
+            self.Frame.Visible         = state and (properties.Fill ~= false) and (properties.Visible or false)
+        end,
+
+        UpdateFill = function(self, state)
+            properties.Fill    = state
+            self.Frame.Visible = state and (properties.Gradient ~= false) and (properties.Visible or false)
+        end,
+
+        UpdateWallCheck = function(self, state) properties.CheckWalls      = state end,
+        UpdateTeamCheck = function(self, state) properties.IgnoreTeammates = state end,
+
+        GetClosestPlayer = function(self)
+            local closestPlayer    = nil
+            local shortestDistance = self.Circle.Radius
+            local raycastParams
+            if properties.CheckWalls and LocalPlayer.Character then
+                raycastParams = RaycastParams.new()
+                raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+                raycastParams.FilterDescendantsInstances = {LocalPlayer.Character}
+            end
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player ~= LocalPlayer and player.Character
+                    and player.Character:FindFirstChild("HumanoidRootPart")
+                then
+                    if properties.IgnoreTeammates
+                        and player.Team == LocalPlayer.Team
+                        and player.Team ~= nil
+                    then continue end
+                    local humanoid = player.Character:FindFirstChild("Humanoid")
+                    if humanoid and humanoid.Health > 0 then
+                        local targetPart = player.Character:FindFirstChild("Head")
+                            or player.Character.HumanoidRootPart
+                        local pos, onScreen = Camera:WorldToViewportPoint(targetPart.Position)
+                        if onScreen then
+                            local dist = (Vector2.new(pos.X, pos.Y) - self.Circle.Position).Magnitude
+                            if dist < shortestDistance then
+                                if properties.CheckWalls and raycastParams
+                                    and LocalPlayer.Character:FindFirstChild("Head")
+                                then
+                                    local headPos = LocalPlayer.Character.Head.Position
+                                    local result  = workspace:Raycast(
+                                        headPos, targetPart.Position - headPos, raycastParams)
+                                    if result and not result.Instance:IsDescendantOf(player.Character) then
+                                        continue
+                                    end
+                                end
+                                shortestDistance = dist
+                                closestPlayer    = player
+                            end
+                        end
+                    end
+                end
+            end
+            return closestPlayer
+        end,
+
+        Remove = function(self)
+            if self.Connection then self.Connection:Disconnect(); self.Connection = nil end
+            if self.Circle     then self.Circle:Remove() end
+            if self.Outline    then self.Outline:Remove() end
+            if self.Frame      then self.Frame:Destroy() end
+        end,
+    }
+
+    local function findClosestOnScreenPos(refCenter)
+        local best, bestDist = nil, math.huge
         for _, player in ipairs(Players:GetPlayers()) do
-            if player ~= LocalPlayer then
-                local refs = GetPlayerRefs(player)
-                if refs and refs.head then
-                    local skip = false
-                    if props.IgnoreTeammates and player.Team ~= nil
-                       and player.Team == LocalPlayer.Team then skip = true end
-                    if not skip then
-                        local sp, on = Camera:WorldToViewportPoint(refs.head.Position)
-                        if on then
-                            local d = (Vector2.new(sp.X, sp.Y) - circle.Position).Magnitude
-                            if d < shortest then shortest = d; closest = player end
+            if player ~= LocalPlayer and player.Character
+                and player.Character:FindFirstChild("HumanoidRootPart")
+            then
+                if properties.IgnoreTeammates
+                    and player.Team == LocalPlayer.Team
+                    and player.Team ~= nil
+                then continue end
+                local humanoid = player.Character:FindFirstChild("Humanoid")
+                if humanoid and humanoid.Health > 0 then
+                    local targetPart = player.Character:FindFirstChild("Head")
+                        or player.Character:FindFirstChild("HumanoidRootPart")
+                    if targetPart then
+                        local pos, onScreen = Camera:WorldToViewportPoint(targetPart.Position)
+                        if onScreen then
+                            local dist = (Vector2.new(pos.X, pos.Y) - refCenter).Magnitude
+                            if dist < bestDist then
+                                bestDist = dist
+                                best = Vector2.new(pos.X, pos.Y)
+                            end
                         end
                     end
                 end
             end
         end
-        return closest
+        return best
     end
 
-    system.UpdateWallCheck = function(self, s) props.CheckWalls = s end
-    system.UpdateTeamCheck = function(self, s) props.IgnoreTeammates = s end
-    system.UpdateGradient  = function(self, s) props.Gradient = s end
-    system.UpdateFill      = function(self, s) props.Fill = s end
+    local function findBarrelScreenPos()
+        local char = LocalPlayer.Character
+        if not char then return nil end
+        local tool = char:FindFirstChildOfClass("Tool")
+        local part
+        if tool then
+            part = tool:FindFirstChild("Muzzle", true) or tool:FindFirstChild("Barrel", true)
+                or tool:FindFirstChildWhichIsA("BasePart", true)
+        end
+        part = part or char:FindFirstChild("HumanoidRootPart")
+        if not part then return nil end
+        local pos, onScreen = Camera:WorldToViewportPoint(part.Position)
+        if not onScreen then return nil end
+        return Vector2.new(pos.X, pos.Y)
+    end
 
-    return RegisterSystem(system)
+    fovObject.Connection = RunService.RenderStepped:Connect(function(dt)
+        if not fovObject.Circle then fovObject.Connection:Disconnect() return end
+
+        local vp = Camera.ViewportSize
+        local center = Vector2.new(vp.X / 2, vp.Y / 2)
+
+        local stickMode = properties.StickMode
+        if stickMode == "Target" then
+            center = findClosestOnScreenPos(center) or center
+        elseif stickMode == "Barrel" then
+            center = findBarrelScreenPos() or center
+        end
+
+        local r = fovObject.Circle.Radius
+        fovObject.Circle.Position  = center
+        fovObject.Outline.Position = center
+        fovObject.Frame.Position  = UDim2.fromOffset(center.X - r, center.Y - r)
+        fovObject.Frame.Size      = UDim2.fromOffset(r * 2, r * 2)
+
+        local gradEnabled = properties.Gradient ~= false
+        fovObject.Frame.Visible    = gradEnabled and (properties.Fill ~= false) and (properties.Visible or false)
+        fovObject.Gradient.Enabled = gradEnabled
+
+        if gradEnabled and properties.GradientSpin ~= false then
+            gradSpin = (gradSpin + dt * (properties.GradientSpeed or 90)) % 360
+            fovObject.Gradient.Rotation = gradSpin
+        end
+    end)
+
+    return AddDrawing(fovObject)
 end
 
---============================================================
--- ClearAll
---============================================================
-function DrawingLibrary:ClearAll()
-    for _, system in ipairs(self._systems) do
-        if system.Destroy then pcall(system.Destroy, system) end
+function DrawingLibrary:MakeHealthBar(target, properties)
+    properties = properties or {}
+    if type(target) ~= "string" then
+        warn("MakeHealthBar: target must be a player name string or \"all\"")
+        return
     end
-    self._systems = {}
-    for _, conn in pairs(self.ESPConnections) do safeDisconnect(conn) end
-    self.ESPConnections = {}
-    for _, d in pairs(self.Drawings) do
-        if d.Destroy then pcall(d.Destroy, d) elseif d.Remove then pcall(d.Remove, d) end
+
+    local isAll          = (string.lower(target) == "all")
+    local specificPlayer = not isAll and Players:FindFirstChild(target) or nil
+
+    local function getColors()
+        return properties.GradientColors or {
+            Color3.fromRGB(255, 0,   0),
+            Color3.fromRGB(255, 200, 0),
+            Color3.fromRGB(0,   255, 0),
+        }
     end
-    self.Drawings = {}
-    for _, i in pairs(self.Instances) do
-        if i.Destroy then pcall(i.Destroy, i) end
+
+    local barObjects  = {}
+    local connections = {}
+
+    local function CreateBarForPlayer(player)
+        if player == LocalPlayer and not properties.ShowLocal then return end
+        if barObjects[player] then return end
+
+        local bgFrame = Instance.new("Frame")
+        bgFrame.BorderSizePixel        = 0
+        bgFrame.BackgroundColor3       = properties.BackgroundColor or Color3.fromRGB(0, 0, 0)
+        bgFrame.BackgroundTransparency = properties.BackgroundAlpha ~= nil
+            and properties.BackgroundAlpha or 0.5
+        bgFrame.Visible                = false
+        bgFrame.ZIndex                 = 2
+        bgFrame.Parent                 = _gradGui
+
+        local fillFrame = Instance.new("Frame")
+        fillFrame.BorderSizePixel        = 0
+        fillFrame.BackgroundColor3       = Color3.new(1, 1, 1)
+        fillFrame.BackgroundTransparency = properties.BarTransparency ~= nil
+            and properties.BarTransparency or 0
+        fillFrame.Visible                = false
+        fillFrame.ZIndex                 = 3
+        fillFrame.Parent                 = _gradGui
+
+        local uig = Instance.new("UIGradient")
+        uig.Color    = buildSequence(getColors())
+        uig.Rotation = 270
+        uig.Parent   = fillFrame
+
+        local distText = Drawing.new("Text")
+        distText.Center       = true
+        distText.Outline      = true
+        distText.OutlineColor = Color3.new(0, 0, 0)
+        distText.Font         = 2
+        distText.Color        = properties.DistanceColor or Color3.new(1, 1, 1)
+        distText.Size         = properties.DistanceSize  or 13
+        distText.Visible      = false
+
+        local weapText = Drawing.new("Text")
+        weapText.Center       = true
+        weapText.Outline      = true
+        weapText.OutlineColor = Color3.new(0, 0, 0)
+        weapText.Font         = 2
+        weapText.Color        = properties.WeaponColor or Color3.new(1, 1, 1)
+        weapText.Size         = properties.WeaponSize  or 13
+        weapText.Visible      = false
+
+        barObjects[player] = {
+            bgFrame    = bgFrame,
+            fillFrame  = fillFrame,
+            uig        = uig,
+            distText   = distText,
+            weapText   = weapText,
+        }
     end
-    self.Instances = {}
-    Occlusion._cache = {}
+
+    local function RemoveBarForPlayer(player)
+        local obj = barObjects[player]
+        if not obj then return end
+        obj.bgFrame:Destroy()
+        obj.fillFrame:Destroy()
+        obj.distText:Remove()
+        obj.weapText:Remove()
+        barObjects[player] = nil
+    end
+
+    if isAll then
+        for _, p in ipairs(Players:GetPlayers()) do CreateBarForPlayer(p) end
+        local jc = Players.PlayerAdded:Connect(CreateBarForPlayer)
+        local lc = Players.PlayerRemoving:Connect(RemoveBarForPlayer)
+        table.insert(connections, jc); table.insert(self.ESPConnections, jc)
+        table.insert(connections, lc); table.insert(self.ESPConnections, lc)
+    elseif specificPlayer then
+        CreateBarForPlayer(specificPlayer)
+    end
+    TrackSubjects(self, target, properties, CreateBarForPlayer)
+
+    local renderConn = RunService.RenderStepped:Connect(function()
+        local worldCamPos = Camera.CFrame.Position
+
+        for player, obj in pairs(barObjects) do
+            local camPos = isSubject(player) and player:CameraPosition() or worldCamPos
+            local function hideAll()
+                obj.bgFrame.Visible   = false
+                obj.fillFrame.Visible = false
+                obj.distText.Visible  = false
+                obj.weapText.Visible  = false
+            end
+
+            if not properties.Visible then hideAll() continue end
+            if SubjectHidden(player) then hideAll() continue end
+
+            if properties.TeammatesOnly
+                and not (player.Team ~= nil and player.Team == LocalPlayer.Team)
+            then hideAll() continue end
+
+            if properties.IgnoreTeammates
+                and player.Team == LocalPlayer.Team
+                and player.Team ~= nil
+            then hideAll() continue end
+
+            if not player or not player.Parent or not player.Character then
+                hideAll() continue
+            end
+
+            local character = player.Character
+            local humanoid  = character:FindFirstChild("Humanoid")
+            if not humanoid or humanoid.Health <= 0 then hideAll() continue end
+
+            if properties.MaxDistance then
+                local root = character:FindFirstChild("HumanoidRootPart")
+                if root and (Camera.CFrame.Position - root.Position).Magnitude > properties.MaxDistance then
+                    hideAll() continue
+                end
+            end
+
+            if properties.VisibilityFn then
+                local vis = properties.VisibilityFn(player)
+                if properties.VisibleOnly and not vis then hideAll() continue end
+                if properties.HiddenOnly  and vis     then hideAll() continue end
+            end
+
+            local pos, size, onScreen = GetCharacterBox(character, player)
+            if not onScreen then hideAll() continue end
+
+            local barW   = properties.BarWidth or 4
+            local offset = properties.Offset   or 6
+            local bx     = pos.X - offset - barW
+            local by     = pos.Y
+            local bh     = size.Y
+
+            local maxHp  = humanoid.MaxHealth > 0 and humanoid.MaxHealth or 100
+            local frac   = math.clamp(humanoid.Health / maxHp, 0, 1)
+            local barH   = bh * frac
+
+            obj.bgFrame.Position             = UDim2.fromOffset(bx - 1, by - 1)
+            obj.bgFrame.Size                 = UDim2.fromOffset(barW + 2, bh + 2)
+            obj.bgFrame.BackgroundColor3     = properties.BackgroundColor or Color3.fromRGB(0,0,0)
+            obj.bgFrame.BackgroundTransparency = properties.BackgroundAlpha ~= nil
+                and properties.BackgroundAlpha or 0.5
+            obj.bgFrame.Visible              = true
+
+            local gradEnabled = properties.Gradient ~= false
+            local fillY = by + (bh - barH)
+            obj.fillFrame.Position             = UDim2.fromOffset(bx, fillY)
+            obj.fillFrame.Size                 = UDim2.fromOffset(barW, barH)
+            obj.fillFrame.BackgroundTransparency = properties.BarTransparency ~= nil
+                and properties.BarTransparency or 0
+            obj.fillFrame.Visible              = true
+
+            obj.uig.Enabled = gradEnabled
+            obj.uig.Color   = buildSequence(getColors())
+
+            if properties.ShowDistance then
+                local root = character.PrimaryPart
+                    or character:FindFirstChild("HumanoidRootPart")
+                    or character:FindFirstChildWhichIsA("BasePart")
+                local dist = root and math.floor((camPos - root.Position).Magnitude) or 0
+                obj.distText.Text     = tostring(dist) .. "m"
+                obj.distText.Color    = properties.DistanceColor or Color3.new(1, 1, 1)
+                obj.distText.Size     = properties.DistanceSize  or 13
+                obj.distText.Position = Vector2.new(pos.X + size.X / 2, pos.Y + size.Y + 2)
+                obj.distText.Visible  = true
+            else
+                obj.distText.Visible = false
+            end
+
+            if properties.ShowWeapon then
+                local wn   = GetWeaponName(player, character, properties.WeaponPath)
+                local yOff = properties.ShowDistance and 16 or 2
+                obj.weapText.Text     = "[" .. wn .. "]"
+                obj.weapText.Color    = properties.WeaponColor or Color3.new(1, 1, 1)
+                obj.weapText.Size     = properties.WeaponSize  or 13
+                obj.weapText.Position = Vector2.new(pos.X + size.X / 2, pos.Y + size.Y + yOff)
+                obj.weapText.Visible  = true
+            else
+                obj.weapText.Visible = false
+            end
+        end
+    end)
+    table.insert(connections, renderConn)
+    table.insert(self.ESPConnections, renderConn)
+
+    local wrapper = {
+        Objects = barObjects,
+
+        UpdateVisible = function(self, state)
+            properties.Visible = state
+            if not state then
+                for _, obj in pairs(self.Objects) do
+                    obj.bgFrame.Visible   = false
+                    obj.fillFrame.Visible = false
+                    obj.distText.Visible  = false
+                    obj.weapText.Visible  = false
+                end
+            end
+        end,
+
+        UpdateGradientColors = function(self, colors)
+            properties.GradientColors = colors
+            local seq = buildSequence(colors)
+            for _, obj in pairs(self.Objects) do obj.uig.Color = seq end
+        end,
+
+        UpdateGradient = function(self, state)
+            properties.Gradient = state
+            for _, obj in pairs(self.Objects) do obj.uig.Enabled = state end
+        end,
+
+        UpdateGradientColor = function(self, index, newColor)
+            local base = properties.GradientColors or {
+                Color3.fromRGB(255, 0,   0),
+                Color3.fromRGB(255, 200, 0),
+                Color3.fromRGB(0,   255, 0),
+            }
+            local newColors, seq = patchColor(base, index, newColor)
+            properties.GradientColors = newColors
+            for _, obj in pairs(self.Objects) do obj.uig.Color = seq end
+        end,
+
+        UpdateBarTransparency = function(self, alpha)
+            properties.BarTransparency = alpha
+            for _, obj in pairs(self.Objects) do
+                obj.fillFrame.BackgroundTransparency = alpha
+            end
+        end,
+
+        UpdateBackgroundAlpha = function(self, alpha)
+            properties.BackgroundAlpha = alpha
+            for _, obj in pairs(self.Objects) do
+                obj.bgFrame.BackgroundTransparency = alpha
+            end
+        end,
+
+        UpdateBackgroundColor = function(self, color)
+            properties.BackgroundColor = color
+            for _, obj in pairs(self.Objects) do
+                obj.bgFrame.BackgroundColor3 = color
+            end
+        end,
+
+        UpdateBarWidth = function(self, w)
+            properties.BarWidth = w
+        end,
+
+        UpdateTeammatesOnly = function(self, state)
+            properties.TeammatesOnly = state
+        end,
+
+        UpdateTeamCheck = function(self, state)
+            properties.IgnoreTeammates = state
+        end,
+
+        UpdateMaxDistance = function(self, dist)
+            properties.MaxDistance = dist
+        end,
+
+        -- new API
+        UpdateVisibilityFn = function(self, fn) properties.VisibilityFn = fn end,
+        UpdateVisibleOnly  = function(self, s)  properties.VisibleOnly  = s end,
+        UpdateHiddenOnly   = function(self, s)  properties.HiddenOnly   = s end,
+        UpdateShowDistance = function(self, s)  properties.ShowDistance = s end,
+        UpdateShowWeapon   = function(self, s)  properties.ShowWeapon   = s end,
+
+        Remove = function(self)
+            for _, conn in pairs(connections) do
+                if conn.Disconnect then conn:Disconnect() end
+            end
+            for player, _ in pairs(self.Objects) do RemoveBarForPlayer(player) end
+        end,
+    }
+
+    return AddDrawing(wrapper)
 end
 
 return DrawingLibrary
