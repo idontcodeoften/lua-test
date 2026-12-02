@@ -862,6 +862,8 @@ function DrawingLibrary:MakeHighlight(targetOrProperties, properties)
 
                 hl.FillTransparency = properties.FillTransparency ~= nil
                     and properties.FillTransparency or hl.FillTransparency
+                hl.OutlineTransparency = properties.OutlineTransparency ~= nil
+                    and properties.OutlineTransparency or hl.OutlineTransparency
 
                 hl.Enabled = enabled
             end
@@ -903,6 +905,12 @@ function DrawingLibrary:MakeHighlight(targetOrProperties, properties)
                 properties.FillTransparency = alpha
                 for _, hl in pairs(highlights) do
                     if hl and hl.Parent then hl.FillTransparency = alpha end
+                end
+            end,
+            UpdateOutlineTransparency = function(self, alpha)
+                properties.OutlineTransparency = alpha
+                for _, hl in pairs(highlights) do
+                    if hl and hl.Parent then hl.OutlineTransparency = alpha end
                 end
             end,
             UpdateUseHiddenColor    = function(self, s) properties.UseHiddenColor    = s end,
