@@ -1,1 +1,2560 @@
-e
+-- ESP library. Usage: local ESP = loadstring(game:HttpGet(ESP_URL))(); ESP:Start()
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local SoundService = game:GetService("SoundService")
+local ContentProvider = game:GetService("ContentProvider")
+local Workspace = game:GetService("Workspace")
+local LocalPlayer = Players.LocalPlayer
+
+local floor, abs, max, min, exp, sqrt = math.floor, math.abs, math.max, math.min, math.exp, math.sqrt
+local sin, cos, rad, deg, atan2, tan, huge = math.sin, math.cos, math.rad, math.deg, math.atan2, math.tan, math.huge
+
+local rgb = Color3.fromRGB
+local WHITE, INK = rgb(255, 255, 255), rgb(11, 14, 20)
+
+---------------------------------------------------------------------- settings
+
+local Config = {
+	Enabled = true,
+	Look = "Mixed", -- "Mixed" | "CS2" | "Fortnite"
+	TeamCheck = true,
+	MaxDistance = 1500,
+	DetailDistance = 300, -- studs; past this: box from cached size, no skeleton
+	Padding = 4,
+	Shake = true,
+
+	-- { start, end } of the gradient for each state
+	Colors = {
+		Hidden = { rgb(255, 104, 96), rgb(255, 70, 150) },
+		Visible = { rgb(70, 232, 170), rgb(70, 170, 255) },
+		Target = { rgb(255, 196, 64), rgb(255, 110, 60) },
+	},
+
+	Box = { Enabled = true, Style = "Corner", Fill = true, Scan = true }, -- "Corner" | "Full" | "3D"
+	Chams = { Enabled = true, FillTransparency = 0.65, OutlineTransparency = 0, Max = 30 },
+	Skeleton = { Enabled = true, Thickness = 1, HeadDot = true },
+	Health = { Enabled = true, Trail = true, Number = true },
+	Shield = { Enabled = true },
+	Ammo = { Enabled = true },
+	Name = { Enabled = true },
+	Info = { Enabled = true, Distance = true, Weapon = true },
+	Flags = { Enabled = true },
+	LookLine = { Enabled = false, Length = 6 },
+	Tracer = { Enabled = false, Origin = "Cursor" }, -- "Cursor" | "Center" | "Bottom"
+	Lock = { Enabled = true },
+	Arrows = { Enabled = true, Radius = 220, MaxDistance = 500 },
+
+	-- Auto shows numbers from health drops: "Target" | "All" | false
+	Damage = { Enabled = true, Auto = "Target", Stack = false, HitMarker = true },
+	Beam = { Enabled = true },
+	Ghost = { Enabled = true },
+	-- OnDeath "Mine" needs a recent hit or the current target; "All" plays for every death
+	Elimination = { Enabled = true, OnDeath = "Mine", Dissolve = true, Banner = true, Feed = true, MaxCubes = 48 },
+	Trajectory = { Enabled = true },
+
+	Log = { Enabled = true },
+	Radar = { Enabled = true, Range = 200, Size = 130 },
+	Watermark = { Enabled = true, Text = "esp" },
+
+	FOV = {
+		Enabled = true,
+		Radius = 150,
+		Unit = "Pixels", -- "Pixels" | "Degrees"
+		Style = "Gradient", -- "Gradient" | "Comet" | "Segments" | "Solid"
+		Follow = "Cursor", -- "Cursor" | "Center"
+		Colors = { rgb(120, 90, 255), rgb(70, 200, 255), rgb(255, 90, 200) },
+		TargetColors = { rgb(255, 214, 64), rgb(255, 110, 60), rgb(255, 214, 64) },
+		Thickness = 2,
+		Spin = 70, -- degrees per second
+		Glow = true,
+		Fill = true,
+		Pulse = true,
+		Snapline = true,
+		AutoTarget = true,
+		RequireVisible = false,
+		DimOutside = false,
+	},
+
+	Sounds = {
+		Enabled = true,
+		Volume = 0.5,
+		Body = "Tick",
+		Headshot = "Bell",
+		ShieldHit = "Zap",
+		ShieldBreak = "Shatter",
+		Elimination = "Slam",
+	},
+}
+
+-- Public Roblox audio by ProSoundEffects and Roblox, looked up 2026-12-28.
+-- Swap in your own uploads with ESP:AddSound(name, id).
+local SoundIds = {
+	Tick = 9120098148,
+	Click = 15675059323,
+	Pop = 9112872239,
+	Bell = 9126073001,
+	Zap = 9119583974,
+	Shatter = 9114592510,
+	Slam = 9118616114,
+}
+
+local FAT, CLEAN = Enum.Font.LuckiestGuy, Enum.Font.GothamBold
+local Looks = {
+	Mixed = { Font = FAT, NameSize = 18, InfoSize = 15, TextStroke = 2, BoxThickness = 2, TopBars = false, BigDamage = true },
+	CS2 = { Font = CLEAN, NameSize = 12, InfoSize = 11, TextStroke = 1, BoxThickness = 1, TopBars = false, BigDamage = false },
+	Fortnite = { Font = FAT, NameSize = 18, InfoSize = 15, TextStroke = 2, BoxThickness = 3, TopBars = true, BigDamage = true },
+}
+
+local KindColors = { Body = WHITE, Headshot = rgb(255, 216, 61), Shield = rgb(92, 200, 255) }
+local KindWords = { Body = "body", Headshot = "head", Shield = "shield" }
+
+---------------------------------------------------------------- pure functions
+
+local Pure = {}
+
+function Pure.clamp01(value)
+	return value < 0 and 0 or value > 1 and 1 or value
+end
+local clamp01 = Pure.clamp01
+
+-- Frame-rate independent smoothing
+function Pure.ease(value, goal, speed, dt)
+	local result = value + (goal - value) * (1 - exp(-speed * dt))
+	return abs(goal - result) < 0.002 and goal or result
+end
+local ease = Pure.ease
+
+-- Overshoots past 1, then settles
+function Pure.pop(age)
+	return max(0.01, 1 - exp(-age * 13) * cos(age * 24))
+end
+
+-- A basis is { px,py,pz, rx,ry,rz, ux,uy,uz, lx,ly,lz }: position, right, up, look
+function Pure.basis(out, x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22)
+	out.px, out.py, out.pz = x, y, z
+	out.rx, out.ry, out.rz = r00, r10, r20
+	out.ux, out.uy, out.uz = r01, r11, r21
+	out.lx, out.ly, out.lz = -r02, -r12, -r22
+	return out
+end
+
+-- World point to (right, up, depth) in a basis
+function Pure.toLocal(b, x, y, z)
+	local dx, dy, dz = x - b.px, y - b.py, z - b.pz
+	return dx * b.rx + dy * b.ry + dz * b.rz, dx * b.ux + dy * b.uy + dz * b.uz, dx * b.lx + dy * b.ly + dz * b.lz
+end
+local toLocal = Pure.toLocal
+
+-- Half-extents of an oriented box along the basis right and up axes, then the
+-- box's own up axis expressed in the basis (used for bones)
+function Pure.partExtents(b, hx, hy, hz, r00, r01, r02, r10, r11, r12, r20, r21, r22)
+	local upRight = b.rx * r01 + b.ry * r11 + b.rz * r21
+	local upUp = b.ux * r01 + b.uy * r11 + b.uz * r21
+	local upDepth = b.lx * r01 + b.ly * r11 + b.lz * r21
+	local ex = abs(b.rx * r00 + b.ry * r10 + b.rz * r20) * hx + abs(upRight) * hy + abs(b.rx * r02 + b.ry * r12 + b.rz * r22) * hz
+	local ey = abs(b.ux * r00 + b.uy * r10 + b.uz * r20) * hx + abs(upUp) * hy + abs(b.ux * r02 + b.uy * r12 + b.uz * r22) * hz
+	return ex, ey, upRight, upUp, upDepth
+end
+local partExtents = Pure.partExtents
+
+-- Clips a segment to depth >= near; returns nil when it is fully behind
+function Pure.clipNear(ax, ay, ad, bx, by, bd, near)
+	if ad < near and bd < near then
+		return nil
+	end
+	if ad < near then
+		local t = (near - ad) / (bd - ad)
+		return ax + (bx - ax) * t, ay + (by - ay) * t, near, bx, by, bd
+	elseif bd < near then
+		local t = (near - bd) / (ad - bd)
+		return ax, ay, ad, bx + (ax - bx) * t, by + (ay - by) * t, near
+	end
+	return ax, ay, ad, bx, by, bd
+end
+
+function Pure.healthColor(fraction)
+	if fraction > 0.5 then
+		local t = (fraction - 0.5) * 2
+		return 255 + (79 - 255) * t, 201 + (227 - 201) * t, 77 + (140 - 77) * t
+	end
+	local t = fraction * 2
+	return 255, 85 + (201 - 85) * t, 72 + (77 - 72) * t
+end
+
+-- Player and tool names go into rich text labels
+function Pure.escape(text)
+	return (string.gsub(string.gsub(string.gsub(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"))
+end
+
+-- blocked(ax,ay,az, bx,by,bz) returns the hit point, or nil when clear
+function Pure.simulateThrow(x, y, z, vx, vy, vz, gravity, step, limit, blocked)
+	local points = { { x, y, z } }
+	for _ = 1, limit do
+		local nx, ny, nz = x + vx * step, y + vy * step - 0.5 * gravity * step * step, z + vz * step
+		vy = vy - gravity * step
+		local hx, hy, hz = blocked(x, y, z, nx, ny, nz)
+		if hx then
+			table.insert(points, { hx, hy, hz })
+			return points, true
+		end
+		x, y, z = nx, ny, nz
+		table.insert(points, { x, y, z })
+	end
+	return points, false
+end
+
+------------------------------------------------------------- instance helpers
+
+local ESP = { Config = Config, Pure = Pure, Version = "1.0.0" }
+
+local started = false
+local clock = 0
+local look = Looks.Mixed
+local gui, shakeRoot, worldFolder, highlightFolder, soundFolder
+local layers = {}
+local connections = {}
+local View = { px = 0, py = 0, pz = 0, width = 1, height = 1, focal = 1, midX = 0, midY = 0 }
+
+local function new(class, props, parent)
+	local object = Instance.new(class)
+	if object:IsA("GuiObject") then
+		object.BorderSizePixel = 0
+	end
+	for key, value in pairs(props) do
+		object[key] = value
+	end
+	object.Parent = parent
+	return object
+end
+
+local function holder(parent, name)
+	return new("Frame", { Name = name, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1) }, parent)
+end
+
+-- Skips the engine write when nothing changed. `state` is a plain Lua table.
+local function put(state, object, key, value)
+	if state[key] ~= value then
+		state[key] = value
+		object[key] = value
+	end
+end
+
+local function round(value)
+	return floor(value + 0.5)
+end
+
+-- Lines are rotated frames: { Frame, x1, y1, x2, y2, Shown }
+local function newLine(parent, thickness, color)
+	local frame = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundColor3 = color or WHITE,
+		Visible = false,
+	}, parent)
+	return { Frame = frame, Thickness = thickness, Shown = false }
+end
+
+local function hideLine(line)
+	if line.Shown then
+		line.Shown = false
+		line.Frame.Visible = false
+	end
+end
+
+local function moveLine(line, x1, y1, x2, y2)
+	-- half-pixel steps keep still targets from writing every frame
+	x1, y1, x2, y2 = round(x1 * 2) / 2, round(y1 * 2) / 2, round(x2 * 2) / 2, round(y2 * 2) / 2
+	if line.x1 ~= x1 or line.y1 ~= y1 or line.x2 ~= x2 or line.y2 ~= y2 then
+		line.x1, line.y1, line.x2, line.y2 = x1, y1, x2, y2
+		local dx, dy = x2 - x1, y2 - y1
+		local frame = line.Frame
+		frame.Position = UDim2.fromOffset((x1 + x2) / 2, (y1 + y2) / 2)
+		frame.Size = UDim2.fromOffset(sqrt(dx * dx + dy * dy) + 1, line.Thickness)
+		frame.Rotation = deg(atan2(dy, dx))
+	end
+	if not line.Shown then
+		line.Shown = true
+		line.Frame.Visible = true
+	end
+end
+
+local NEAR = 0.2
+
+local function toScreen(right, up, depth)
+	local scale = View.focal / depth
+	return View.midX + right * scale, View.midY - up * scale
+end
+
+local function moveLineLocal(line, ax, ay, ad, bx, by, bd)
+	ax, ay, ad, bx, by, bd = Pure.clipNear(ax, ay, ad, bx, by, bd, NEAR)
+	if not ax then
+		return hideLine(line)
+	end
+	local x1, y1 = toScreen(ax, ay, ad)
+	local x2, y2 = toScreen(bx, by, bd)
+	moveLine(line, x1, y1, x2, y2)
+end
+
+local function moveLineWorld(line, a, b)
+	local ax, ay, ad = toLocal(View, a.X, a.Y, a.Z)
+	local bx, by, bd = toLocal(View, b.X, b.Y, b.Z)
+	moveLineLocal(line, ax, ay, ad, bx, by, bd)
+end
+
+local function newText(parent, size, props)
+	local object = new("TextLabel", {
+		BackgroundTransparency = 1,
+		Font = look.Font,
+		TextSize = size,
+		TextColor3 = WHITE,
+		Text = "",
+		AutomaticSize = Enum.AutomaticSize.XY,
+	}, nil)
+	for key, value in pairs(props) do
+		object[key] = value
+	end
+	local stroke = new("UIStroke", { Color = INK, Thickness = look.TextStroke }, object)
+	object.Parent = parent
+	return object, stroke
+end
+
+local function newCircle(parent, thickness, transparency)
+	local frame = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1 }, parent)
+	new("UICorner", { CornerRadius = UDim.new(1, 0) }, frame)
+	local stroke = new("UIStroke", { Color = WHITE, Thickness = thickness, Transparency = transparency }, frame)
+	local gradient = new("UIGradient", {}, stroke)
+	return { Frame = frame, Stroke = stroke, Gradient = gradient, State = {} }
+end
+
+-- Bars pointing away from a centre: hit markers and headshot bursts
+local function newRays(parent, count, inner, length, thickness, offset)
+	local root = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(0, 0), Visible = false }, parent)
+	local scale = new("UIScale", {}, root)
+	local bars = {}
+	for index = 1, count do
+		local angle = (index - 1) / count * 360 + offset
+		local reach = inner + length / 2
+		bars[index] = new("Frame", {
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			Position = UDim2.fromOffset(cos(rad(angle)) * reach, sin(rad(angle)) * reach),
+			Size = UDim2.fromOffset(length, thickness),
+			Rotation = angle,
+		}, root)
+	end
+	return { Root = root, Scale = scale, Bars = bars }
+end
+
+local function paintRays(rays, color, transparency)
+	for _, bar in ipairs(rays.Bars) do
+		if color then
+			bar.BackgroundColor3 = color
+		end
+		bar.BackgroundTransparency = transparency
+	end
+end
+
+------------------------------------------------------------------------ sounds
+
+local sounds, lastPlayed = {}, {}
+
+local function soundFor(name)
+	local id = SoundIds[name]
+	if not id then
+		return nil
+	end
+	if not sounds[name] then
+		sounds[name] = new("Sound", {
+			Name = name,
+			SoundId = type(id) == "number" and "rbxassetid://" .. id or id,
+		}, soundFolder)
+	end
+	return sounds[name]
+end
+
+function ESP:PlaySound(name)
+	local sound = started and Config.Sounds.Enabled and soundFor(name)
+	-- a shotgun landing 8 pellets should not play 8 stacked copies
+	if sound and clock - (lastPlayed[name] or -1) > 0.04 then
+		lastPlayed[name] = clock
+		sound.Volume = Config.Sounds.Volume
+		SoundService:PlayLocalSound(sound)
+	end
+end
+
+function ESP:AddSound(name, id)
+	SoundIds[name] = id
+	if sounds[name] then
+		sounds[name]:Destroy()
+		sounds[name] = nil
+	end
+end
+
+----------------------------------------------------------------------- effects
+
+local effects = {}
+
+-- update(age, dt) runs each frame until `life`; finish() returns pooled objects
+local function addEffect(life, update, finish)
+	local effect = { Age = 0, Life = life, Update = update, Finish = finish }
+	table.insert(effects, effect)
+	return effect
+end
+
+local function stepEffects(dt)
+	for index = #effects, 1, -1 do
+		local effect = effects[index]
+		effect.Age = effect.Age + dt
+		if effect.Age >= effect.Life then
+			effects[index] = effects[#effects]
+			effects[#effects] = nil
+			effect.Finish()
+		else
+			effect.Update(effect.Age, dt)
+		end
+	end
+end
+
+local pools = {}
+
+local function take(kind, create)
+	local pool = pools[kind]
+	return pool and table.remove(pool) or create()
+end
+
+local function give(kind, object)
+	pools[kind] = pools[kind] or {}
+	table.insert(pools[kind], object)
+end
+
+local AWAY = CFrame.new(0, 1e5, 0)
+
+local function takePart(shape, size, color, material, transparency)
+	local part = take(shape, function()
+		return new("Part", {
+			Anchored = true,
+			CanCollide = false,
+			CanQuery = false,
+			CanTouch = false,
+			CastShadow = false,
+			Shape = Enum.PartType[shape],
+			TopSurface = Enum.SurfaceType.Smooth,
+			BottomSurface = Enum.SurfaceType.Smooth,
+			CFrame = AWAY,
+		}, worldFolder)
+	end)
+	part.Size = size
+	part.Color = color
+	part.Material = material
+	part.Transparency = transparency
+	return part
+end
+
+local function givePart(shape, part)
+	part.CFrame = AWAY
+	give(shape, part)
+end
+
+-- pieces: array of { Part, CFrame, Velocity, Spin, Delay }
+local function flyPieces(pieces, life, gravity)
+	local parts, frames = {}, {}
+	for index, piece in ipairs(pieces) do
+		parts[index], frames[index] = piece.Part, piece.CFrame
+	end
+	Workspace:BulkMoveTo(parts, frames, Enum.BulkMoveMode.FireCFrameChanged)
+	local shownFade = 0
+	addEffect(life, function(age)
+		for index, piece in ipairs(pieces) do
+			local t = max(0, age - piece.Delay)
+			local spin = piece.Spin * t
+			frames[index] = (piece.CFrame + piece.Velocity * t + Vector3.new(0, 0.5 * gravity * t * t, 0))
+				* CFrame.Angles(spin, spin * 0.7, 0)
+		end
+		Workspace:BulkMoveTo(parts, frames, Enum.BulkMoveMode.FireCFrameChanged)
+		-- ten fade steps instead of one write per part per frame
+		local fade = floor(clamp01(age / life * 2 - 1) * 10) / 10
+		if fade ~= shownFade then
+			shownFade = fade
+			for _, part in ipairs(parts) do
+				part.Transparency = 0.15 + 0.85 * fade
+			end
+		end
+	end, function()
+		for _, part in ipairs(parts) do
+			givePart("Block", part)
+		end
+	end)
+end
+
+----------------------------------------------------------------------- toasts
+
+-- Stacked, self-expiring text rows: hit log (left) and kill feed (right)
+local function newToasts(parent, props, rowHeight, limit, life)
+	local root = new("Frame", props, parent)
+	local rows, free = {}, {}
+	local api = { Root = root }
+
+	function api.Push(text, color)
+		local row = table.remove(free)
+		if not row and #rows >= limit then
+			row = table.remove(rows, 1)
+		end
+		if not row then
+			local label = new("TextLabel", {
+				BackgroundColor3 = INK,
+				BackgroundTransparency = 0.3,
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.fromOffset(0, rowHeight - 3),
+				Font = CLEAN,
+				TextSize = 12,
+				TextColor3 = WHITE,
+				RichText = true,
+			}, root)
+			new("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, label)
+			new("UICorner", { CornerRadius = UDim.new(0, 3) }, label)
+			local stroke = new("UIStroke", { Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, label)
+			row = { Label = label, Stroke = stroke, State = {} }
+		end
+		row.Age = 0
+		row.Label.Text = text
+		row.Stroke.Color = color
+		row.Label.Visible = true
+		table.insert(rows, row)
+	end
+
+	function api.Step(dt)
+		for index = #rows, 1, -1 do
+			local row = rows[index]
+			row.Age = row.Age + dt
+			if row.Age > life then
+				row.Label.Visible = false
+				table.remove(rows, index)
+				table.insert(free, row)
+			end
+		end
+		for index, row in ipairs(rows) do
+			local shown = floor(min(clamp01(row.Age * 6), clamp01((life - row.Age) * 3)) * 20) / 20
+			local slide = props.AnchorPoint.X == 1 and 24 or -24
+			local key = shown * 100 + index
+			if row.State.Key ~= key then
+				row.State.Key = key
+				row.Label.AnchorPoint = Vector2.new(props.AnchorPoint.X, 0)
+				row.Label.Position = UDim2.new(props.AnchorPoint.X, slide * (1 - shown), 0, (index - 1) * rowHeight)
+				row.Label.TextTransparency = 1 - shown
+				row.Label.BackgroundTransparency = 1 - 0.7 * shown
+				row.Stroke.Transparency = 1 - 0.6 * shown
+			end
+		end
+	end
+
+	return api
+end
+
+--------------------------------------------------------------- per-target view
+
+local viewVersion, viewPool, viewCount = 0, {}, 0
+
+-- Remembers an object's normal transparency so the whole view can fade at once
+local function fades(view, object, key, base)
+	table.insert(view.Fades, { object, key, base })
+	object[key] = base
+end
+
+local function newBar(view, vertical, props, color)
+	local back = new("Frame", props, view.Root)
+	back.BackgroundColor3 = INK
+	fades(view, back, "BackgroundTransparency", 0.2)
+	new("UICorner", { CornerRadius = UDim.new(0, 2) }, back)
+	local inner = new("Frame", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(1, 1),
+		Size = UDim2.new(1, -2, 1, -2),
+	}, back)
+	local anchor = vertical and Vector2.new(0, 1) or Vector2.new(0, 0)
+	local place = vertical and UDim2.fromScale(0, 1) or UDim2.fromScale(0, 0)
+	local trail = new("Frame", { AnchorPoint = anchor, Position = place, BackgroundColor3 = WHITE }, inner)
+	fades(view, trail, "BackgroundTransparency", 0.2)
+	local fill = new("Frame", { AnchorPoint = anchor, Position = place, BackgroundColor3 = color }, inner)
+	fades(view, fill, "BackgroundTransparency", 0)
+	new("UIGradient", {
+		Rotation = vertical and 0 or 90,
+		Color = ColorSequence.new(WHITE, rgb(190, 190, 190)),
+	}, fill)
+	return { Back = back, Trail = trail, Fill = fill, Vertical = vertical, Shown = true }
+end
+
+local function setBar(bar, value, trail)
+	value, trail = floor(clamp01(value) * 200 + 0.5) / 200, floor(clamp01(trail) * 200 + 0.5) / 200
+	if bar.Value ~= value then
+		bar.Value = value
+		bar.Fill.Size = bar.Vertical and UDim2.fromScale(1, value) or UDim2.fromScale(value, 1)
+	end
+	if bar.TrailValue ~= trail then
+		bar.TrailValue = trail
+		bar.Trail.Size = bar.Vertical and UDim2.fromScale(1, trail) or UDim2.fromScale(trail, 1)
+	end
+end
+
+local function showBar(bar, shown)
+	if bar.Shown ~= shown then
+		bar.Shown = shown
+		bar.Back.Visible = shown
+	end
+end
+
+local function buildBox(view)
+	local thick = look.BoxThickness
+	if Config.Box.Style == "Full" then
+		local dark = new("UIStroke", { Color = INK, Thickness = thick + 1 }, holder(view.Root, "Outline"))
+		fades(view, dark, "Transparency", 0.3)
+		local stroke = new("UIStroke", { Color = WHITE, Thickness = thick }, holder(view.Root, "Edge"))
+		fades(view, stroke, "Transparency", 0)
+		view.EdgeGradient = new("UIGradient", { Rotation = 60 }, stroke)
+	elseif Config.Box.Style == "3D" then
+		view.Edges = {}
+		for index = 1, 12 do
+			view.Edges[index] = newLine(view.Lines, thick)
+			fades(view, view.Edges[index].Frame, "BackgroundTransparency", 0)
+		end
+	else
+		view.Corners = {}
+		for pass = 1, 2 do -- dark outline first, then colour
+			local grow = pass == 1 and 1 or 0
+			for corner = 0, 3 do
+				local x, y = corner % 2, floor(corner / 2)
+				for side = 1, 2 do
+					local wide = side == 1
+					local frame = new("Frame", {
+						AnchorPoint = Vector2.new(x, y),
+						Position = UDim2.new(x, x == 0 and -grow or grow, y, y == 0 and -grow or grow),
+						Size = wide and UDim2.new(0.22, grow * 2, 0, thick + grow * 2) or UDim2.new(0, thick + grow * 2, 0.22, grow * 2),
+						BackgroundColor3 = INK,
+						ZIndex = pass,
+					}, view.Root)
+					fades(view, frame, "BackgroundTransparency", pass == 1 and 0.3 or 0)
+					if pass == 2 then
+						table.insert(view.Corners, { frame, (x + y) / 2 })
+					end
+				end
+			end
+		end
+	end
+end
+
+local function createView()
+	local view = { Fades = {}, Version = viewVersion, ScanState = {}, DotState = {}, Pills = {} }
+	view.Root = new("Frame", { BackgroundTransparency = 1, Visible = false }, layers.Boxes)
+	view.Lines = holder(layers.Lines, "Lines")
+	view.Lines.Visible = false
+
+	if Config.Box.Enabled then
+		if Config.Box.Fill then
+			local fill = holder(view.Root, "Fill")
+			fades(view, fill, "BackgroundTransparency", 0)
+			fill.BackgroundColor3 = WHITE
+			view.FillGradient = new("UIGradient", { Rotation = 90, Transparency = NumberSequence.new(0.8, 0.96) }, fill)
+		end
+		if Config.Box.Scan then
+			view.Scan = new("Frame", { Size = UDim2.fromScale(1, 0.12), Visible = false, BackgroundColor3 = WHITE }, view.Root)
+			new("UIGradient", { Rotation = 90, Transparency = NumberSequence.new(1, 0.35) }, view.Scan)
+		end
+		buildBox(view)
+	end
+
+	local top, bottom = -4, 5
+	if Config.Health.Enabled then
+		if look.TopBars then
+			view.Health = newBar(view, false, { Position = UDim2.new(0, 0, 0, -13), Size = UDim2.new(1, 0, 0, 9) }, WHITE)
+			top = -15
+		else
+			view.Health = newBar(view, true, { Position = UDim2.new(0, -9, 0, 0), Size = UDim2.new(0, 5, 1, 0) }, WHITE)
+		end
+		if Config.Health.Number then
+			local text, stroke = newText(view.Root, look.InfoSize - 2, look.TopBars
+				and { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(1, 5, 0, -9) }
+				or { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(0, -12, 0, 0) })
+			fades(view, text, "TextTransparency", 0)
+			fades(view, stroke, "Transparency", 0)
+			view.HealthText = text
+		end
+	end
+	if Config.Shield.Enabled then
+		local place = look.TopBars and UDim2.new(0, 0, 0, top - 9) or UDim2.new(0, 0, 1, bottom)
+		view.Shield = newBar(view, false, { Position = place, Size = UDim2.new(1, 0, 0, look.TopBars and 9 or 5) }, rgb(75, 184, 255))
+		if look.TopBars then
+			top = top - 11
+		else
+			bottom = bottom + 7
+		end
+	end
+	if Config.Ammo.Enabled then
+		view.Ammo = newBar(view, false, { Position = UDim2.new(0, 0, 1, bottom), Size = UDim2.new(1, 0, 0, 4) }, rgb(255, 201, 77))
+		bottom = bottom + 6
+	end
+	if Config.Name.Enabled then
+		local text, stroke = newText(view.Root, look.NameSize, { AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 0, top) })
+		fades(view, text, "TextTransparency", 0)
+		fades(view, stroke, "Transparency", 0)
+		view.Name = text
+	end
+	if Config.Info.Enabled then
+		local text, stroke = newText(view.Root, look.InfoSize, { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 1, bottom), RichText = true })
+		fades(view, text, "TextTransparency", 0)
+		fades(view, stroke, "Transparency", 0)
+		view.Info = text
+	end
+	if Config.Flags.Enabled then
+		view.Flags = new("Frame", {
+			BackgroundTransparency = 1,
+			Position = UDim2.new(1, look.TopBars and 34 or 7, 0, 0),
+			Size = UDim2.fromOffset(0, 0),
+		}, view.Root)
+		new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, view.Flags)
+	end
+
+	if Config.Skeleton.Enabled then
+		view.Bones = {}
+		if Config.Skeleton.HeadDot then
+			view.HeadDot = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(5, 5), Visible = false }, view.Lines)
+			new("UICorner", { CornerRadius = UDim.new(1, 0) }, view.HeadDot)
+			fades(view, view.HeadDot, "BackgroundTransparency", 0)
+		end
+	end
+	if Config.LookLine.Enabled then
+		view.LookLine = newLine(view.Lines, 1)
+		fades(view, view.LookLine.Frame, "BackgroundTransparency", 0.1)
+	end
+	if Config.Tracer.Enabled then
+		view.Tracer = newLine(view.Lines, 1)
+		fades(view, view.Tracer.Frame, "BackgroundTransparency", 0.2)
+		view.TracerGradient = new("UIGradient", { Transparency = NumberSequence.new(0.9, 0) }, view.Tracer.Frame)
+	end
+	return view
+end
+
+local function acquireView()
+	while #viewPool > 0 do
+		local view = table.remove(viewPool)
+		if view.Version == viewVersion then
+			viewCount = viewCount + 1
+			return view
+		end
+		view.Root:Destroy()
+		view.Lines:Destroy()
+	end
+	viewCount = viewCount + 1
+	return createView()
+end
+
+local function showView(view, shown)
+	if view.Shown ~= shown then
+		view.Shown = shown
+		view.Root.Visible = shown
+		view.Lines.Visible = shown
+	end
+end
+
+local function releaseView(entity)
+	local view = entity.View
+	if view then
+		entity.View = nil
+		viewCount = viewCount - 1
+		showView(view, false)
+		table.insert(viewPool, view)
+	end
+end
+
+local function setAlpha(view, alpha)
+	alpha = floor(alpha * 25 + 0.5) / 25
+	if view.Alpha ~= alpha then
+		view.Alpha = alpha
+		for _, item in ipairs(view.Fades) do
+			item[1][item[2]] = 1 - (1 - item[3]) * alpha
+		end
+	end
+end
+
+local function setColors(view, first, second)
+	if view.First == first and view.Second == second then
+		return
+	end
+	view.First, view.Second = first, second
+	local sequence = ColorSequence.new(first, second)
+	if view.FillGradient then
+		view.FillGradient.Color = sequence
+	end
+	if view.EdgeGradient then
+		view.EdgeGradient.Color = sequence
+	end
+	if view.TracerGradient then
+		view.TracerGradient.Color = sequence
+	end
+	if view.Corners then
+		for _, corner in ipairs(view.Corners) do
+			corner[1].BackgroundColor3 = first:Lerp(second, corner[2])
+		end
+	end
+	if view.Edges then
+		for index, line in ipairs(view.Edges) do
+			line.Frame.BackgroundColor3 = first:Lerp(second, (index - 1) / 11)
+		end
+	end
+	if view.HeadDot then
+		view.HeadDot.BackgroundColor3 = first
+	end
+	if view.LookLine then
+		view.LookLine.Frame.BackgroundColor3 = first
+	end
+end
+
+---------------------------------------------------------------------- entities
+
+local entities, entityList = {}, {}
+local target, manualTarget = nil, nil
+local providers, flags = {}, {}
+
+local R6_PARTS = { "Head", "Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg" }
+local R15_PARTS = {
+	"Head", "UpperTorso", "LowerTorso",
+	"LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm", "RightLowerArm", "RightHand",
+	"LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot",
+}
+-- { part, height on it (-0.5 bottom .. 0.5 top), part, height }
+local R6_BONES = {
+	{ "Head", 0, "Torso", 0.45 }, { "Torso", 0.45, "Torso", -0.5 },
+	{ "Torso", 0.45, "Left Arm", 0.4 }, { "Left Arm", 0.4, "Left Arm", -0.45 },
+	{ "Torso", 0.45, "Right Arm", 0.4 }, { "Right Arm", 0.4, "Right Arm", -0.45 },
+	{ "Torso", -0.5, "Left Leg", 0.4 }, { "Left Leg", 0.4, "Left Leg", -0.45 },
+	{ "Torso", -0.5, "Right Leg", 0.4 }, { "Right Leg", 0.4, "Right Leg", -0.45 },
+}
+local R15_BONES = {
+	{ "Head", 0, "UpperTorso", 0.4 }, { "UpperTorso", 0.4, "LowerTorso", -0.2 },
+	{ "UpperTorso", 0.4, "LeftUpperArm", 0.3 }, { "LeftUpperArm", 0.3, "LeftLowerArm", 0.4 }, { "LeftLowerArm", 0.4, "LeftHand", 0 },
+	{ "UpperTorso", 0.4, "RightUpperArm", 0.3 }, { "RightUpperArm", 0.3, "RightLowerArm", 0.4 }, { "RightLowerArm", 0.4, "RightHand", 0 },
+	{ "LowerTorso", -0.2, "LeftUpperLeg", 0.4 }, { "LeftUpperLeg", 0.4, "LeftLowerLeg", 0.4 }, { "LeftLowerLeg", 0.4, "LeftFoot", 0 },
+	{ "LowerTorso", -0.2, "RightUpperLeg", 0.4 }, { "RightUpperLeg", 0.4, "RightLowerLeg", 0.4 }, { "RightLowerLeg", 0.4, "RightFoot", 0 },
+}
+
+local scratchBasis = {}
+
+-- Caches everything that only changes when the model's children change
+local function scanModel(entity)
+	entity.Dirty = false
+	local model = entity.Model
+	local parts, indexOf = {}, {}
+	local isR15 = model:FindFirstChild("UpperTorso") ~= nil
+	if model:IsA("BasePart") then
+		parts[1] = model
+	else
+		for _, name in ipairs(isR15 and R15_PARTS or R6_PARTS) do
+			local part = model:FindFirstChild(name)
+			if part and part:IsA("BasePart") then
+				table.insert(parts, part)
+				indexOf[name] = #parts
+			end
+		end
+		if #parts < 2 then -- not a character: take whatever parts it has
+			parts, indexOf = {}, {}
+			for _, object in ipairs(model:GetDescendants()) do
+				if object:IsA("BasePart") and #parts < 16 then
+					table.insert(parts, object)
+				end
+			end
+		end
+	end
+
+	local rootPart = parts[1]
+	if not model:IsA("BasePart") then
+		rootPart = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or parts[1]
+	end
+	entity.Parts, entity.RootPart = parts, rootPart
+	entity.Head = indexOf.Head and parts[indexOf.Head] or rootPart
+	entity.HeadIndex = indexOf.Head or 1
+	entity.Half = {}
+	entity.Cache = entity.Cache or {}
+
+	entity.Bones = {}
+	for _, bone in ipairs(isR15 and R15_BONES or R6_BONES) do
+		local a, b = indexOf[bone[1]], indexOf[bone[3]]
+		if a and b then
+			table.insert(entity.Bones, { a, bone[2] * parts[a].Size.Y, b, bone[4] * parts[b].Size.Y })
+		end
+	end
+	if not rootPart then
+		return
+	end
+
+	-- size of the body around the root part, used at long range and for 3D boxes
+	local basis = Pure.basis(scratchBasis, rootPart.CFrame:GetComponents())
+	local x1, x2, y1, y2, z1, z2 = huge, -huge, huge, -huge, huge, -huge
+	for index, part in ipairs(parts) do
+		local size = part.Size
+		entity.Half[index] = { size.X / 2, size.Y / 2, size.Z / 2 }
+		local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = part.CFrame:GetComponents()
+		local cx, cy, cz = toLocal(basis, x, y, z)
+		local ex, ey = partExtents(basis, size.X / 2, size.Y / 2, size.Z / 2, r00, r01, r02, r10, r11, r12, r20, r21, r22)
+		local ez = abs(basis.lx * r00 + basis.ly * r10 + basis.lz * r20) * size.X / 2
+			+ abs(basis.lx * r01 + basis.ly * r11 + basis.lz * r21) * size.Y / 2
+			+ abs(basis.lx * r02 + basis.ly * r12 + basis.lz * r22) * size.Z / 2
+		x1, x2 = min(x1, cx - ex), max(x2, cx + ex)
+		y1, y2 = min(y1, cy - ey), max(y2, cy + ey)
+		z1, z2 = min(z1, cz - ez), max(z2, cz + ez)
+	end
+	entity.Bounds = { (x1 + x2) / 2, (y1 + y2) / 2, (z1 + z2) / 2, (x2 - x1) / 2, (y2 - y1) / 2, (z2 - z1) / 2 }
+end
+
+local eliminate, registerHit
+
+local function onHealth(entity, health)
+	local drop = entity.Health - health
+	entity.Health = health
+	if entity.Dead and health > 0 then
+		entity.Dead = false
+	end
+	if drop <= 0.5 then
+		return
+	end
+	-- damage already reported through ESP:Hit is not shown twice
+	if entity.Claimed and clock < entity.ClaimedUntil then
+		local used = min(entity.Claimed, drop)
+		entity.Claimed, drop = entity.Claimed - used, drop - used
+	end
+	local auto = Config.Damage.Auto
+	if drop > 0.5 and (auto == "All" or auto == "Target" and entity == target) then
+		registerHit(entity, { Damage = drop, Kind = "Body", Auto = true })
+	end
+end
+
+local function removeEntity(model)
+	local entity = entities[model]
+	if not entity then
+		return
+	end
+	entities[model] = nil
+	for index, other in ipairs(entityList) do
+		if other == entity then
+			table.remove(entityList, index)
+			break
+		end
+	end
+	for _, connection in ipairs(entity.Connections) do
+		connection:Disconnect()
+	end
+	releaseView(entity)
+	if entity.Arrow then
+		entity.Arrow.Root:Destroy()
+	end
+	if entity.Dot then
+		entity.Dot:Destroy()
+	end
+	if entity.Highlight then
+		entity.Highlight:Destroy()
+	end
+	if target == entity then
+		target = nil
+	end
+	if manualTarget == entity then
+		manualTarget = nil
+	end
+end
+
+local function addEntity(model, options, player)
+	if entities[model] then
+		removeEntity(model)
+	end
+	local entity = {
+		Model = model,
+		Player = player,
+		Options = options or {},
+		Connections = {},
+		Dirty = true,
+		Show = 0, Visible = 0, Lock = 0, Flash = 0, Dim = 1,
+		Health = 100, MaxHealth = 100, HealthShown = 1, HealthTrail = 1, TrailWait = 0,
+		ShieldShown = 0,
+		-- spread slow work so targets do not all refresh on the same frame
+		NextSlow = clock + (#entityList % 6) / 60,
+		NextRay = 0,
+		Text = {},
+	}
+	entity.Name = entity.Options.Name or player and player.DisplayName or model.Name
+	entities[model] = entity
+	table.insert(entityList, entity)
+
+	local function listen(signal, callback)
+		table.insert(entity.Connections, signal:Connect(callback))
+	end
+	local function useHumanoid(humanoid)
+		entity.Humanoid = humanoid
+		entity.Health, entity.MaxHealth = humanoid.Health, max(1, humanoid.MaxHealth)
+		entity.HealthShown = clamp01(entity.Health / entity.MaxHealth)
+		entity.HealthTrail = entity.HealthShown
+		entity.Dead = humanoid.Health <= 0
+		listen(humanoid.HealthChanged, function(health)
+			onHealth(entity, health)
+		end)
+		listen(humanoid.Died, function()
+			if entity.Dead then
+				return
+			end
+			local mine = entity == target or entity.LastHit and clock - entity.LastHit < 5
+			if Config.Elimination.OnDeath == "All" or mine then
+				eliminate(entity)
+			end
+			entity.Dead = true
+		end)
+	end
+
+	-- parts stream in and out, and characters load in pieces
+	listen(model.ChildAdded, function(child)
+		entity.Dirty = true
+		if child:IsA("Humanoid") and not entity.Humanoid then
+			useHumanoid(child)
+		end
+	end)
+	listen(model.ChildRemoved, function()
+		entity.Dirty = true
+	end)
+	listen(model.AncestryChanged, function()
+		if not model:IsDescendantOf(Workspace) then
+			removeEntity(model)
+		end
+	end)
+	local humanoid = model:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		useHumanoid(humanoid)
+	end
+	return entity
+end
+
+local playerConnections = {}
+
+local function trackPlayer(player)
+	if player == LocalPlayer then
+		return
+	end
+	playerConnections[player] = player.CharacterAdded:Connect(function(character)
+		-- the event can fire before the character is parented to the world
+		task.defer(function()
+			if started and character:IsDescendantOf(Workspace) then
+				addEntity(character, nil, player)
+			end
+		end)
+	end)
+	if player.Character and player.Character:IsDescendantOf(Workspace) then
+		addEntity(player.Character, nil, player)
+	end
+end
+
+local function untrackPlayer(player)
+	if playerConnections[player] then
+		playerConnections[player]:Disconnect()
+		playerConnections[player] = nil
+	end
+	if player.Character then
+		removeEntity(player.Character)
+	end
+end
+
+local function resolve(subject)
+	if subject == nil then
+		return nil
+	end
+	return entities[subject] or typeof(subject) == "Instance" and subject:IsA("Player") and entities[subject.Character] or nil
+end
+
+------------------------------------------------------------------- hit effects
+
+local shake = 0
+local log, feed, banner
+
+local function projectWorld(position)
+	local x, y, depth = toLocal(View, position.X, position.Y, position.Z)
+	if depth < NEAR then
+		return nil
+	end
+	return toScreen(x, y, depth)
+end
+
+local function spawnNumber(entity, amount, kind, position)
+	local style = look
+	local key = "Number" .. Config.Look
+	local number = take(key, function()
+		local label, stroke = newText(layers.Effects, 30, { AnchorPoint = Vector2.new(0.5, 0.5), Visible = false })
+		stroke.Thickness = style.BigDamage and 4 or 1
+		return { Label = label, Stroke = stroke, Scale = new("UIScale", {}, label) }
+	end)
+	local label, big = number.Label, style.BigDamage
+	local head = kind == "Headshot"
+	local drift = math.random(-10, 10)
+	label.Text = big and tostring(round(amount)) or "-" .. round(amount)
+	label.TextColor3 = KindColors[kind]
+	label.TextSize = big and (head and 52 or 38) or 15
+	label.Rotation = big and -6 or 0
+
+	local burst
+	if big and head then
+		burst = take("Burst", function()
+			return newRays(layers.Effects, 14, 34, 14, 3, 0)
+		end)
+		paintRays(burst, KindColors.Headshot, 0)
+	end
+
+	local effect
+	effect = addEffect(1.2, function(age)
+		local x, y = projectWorld(position)
+		local shown = x ~= nil
+		label.Visible = shown
+		if shown then
+			label.Position = UDim2.fromOffset(x + 60 + drift + 14 * age, y - 36 * (1 - exp(-age * 3)))
+			number.Scale.Scale = big and Pure.pop(age) or 1
+			local fade = 1 - clamp01((1.2 - age) * 3)
+			label.TextTransparency, number.Stroke.Transparency = fade, fade
+		end
+		if burst then
+			burst.Root.Visible = shown and age < 0.4
+			if burst.Root.Visible then
+				burst.Root.Position = label.Position
+				burst.Scale.Scale = 0.8 + age * 2
+				paintRays(burst, nil, age / 0.4)
+			end
+		end
+	end, function()
+		label.Visible = false
+		give(key, number)
+		if burst then
+			burst.Root.Visible = false
+			give("Burst", burst)
+		end
+		if entity.Number and entity.Number.Effect == effect then
+			entity.Number = nil
+		end
+	end)
+	entity.Number = { Effect = effect, Amount = amount, Label = label, Kind = kind, Big = big }
+end
+
+local function spawnHitMarker(kind, position)
+	local marker = take("Marker", function()
+		return newRays(layers.Effects, 4, 6, 9, 2, 45)
+	end)
+	paintRays(marker, KindColors[kind], 0)
+	addEffect(0.4, function(age)
+		local x, y = projectWorld(position)
+		marker.Root.Visible = x ~= nil
+		if x then
+			marker.Root.Position = UDim2.fromOffset(x, y)
+			marker.Scale.Scale = 1 + 0.8 * exp(-age * 14)
+			paintRays(marker, nil, age / 0.4)
+		end
+	end, function()
+		marker.Root.Visible = false
+		give("Marker", marker)
+	end)
+end
+
+function ESP:Beam(from, to, color)
+	if not (started and Config.Beam.Enabled) then
+		return
+	end
+	local pair = take("BeamLines", function()
+		return { newLine(layers.Effects, 6), newLine(layers.Effects, 2) }
+	end)
+	local glow, core = pair[1], pair[2]
+	glow.Frame.BackgroundColor3 = color or WHITE
+	addEffect(0.5, function(age)
+		moveLineWorld(glow, from, to)
+		moveLineWorld(core, from, to)
+		glow.Frame.BackgroundTransparency = 0.5 + age
+		core.Frame.BackgroundTransparency = age * 2
+	end, function()
+		hideLine(glow)
+		hideLine(core)
+		give("BeamLines", pair)
+	end)
+end
+
+local function spawnGhost(entity, color)
+	local parts = {}
+	for index, part in ipairs(entity.Parts or {}) do
+		local ghost = takePart("Block", part.Size, color, Enum.Material.ForceField, 0.2)
+		ghost.CFrame = part.CFrame
+		parts[index] = ghost
+	end
+	local shownStep = 0
+	addEffect(0.8, function(age)
+		local step = floor(age / 0.8 * 10)
+		if step ~= shownStep then
+			shownStep = step
+			for _, part in ipairs(parts) do
+				part.Transparency = 0.2 + 0.08 * step
+			end
+		end
+	end, function()
+		for _, part in ipairs(parts) do
+			givePart("Block", part)
+		end
+	end)
+end
+
+local ICE = rgb(143, 220, 255)
+
+local function shatterShield(entity)
+	local rootPart = entity.RootPart
+	if not rootPart then
+		return
+	end
+	local pieces = {}
+	for index = 1, 18 do
+		local angle = index * 2.4
+		local direction = Vector3.new(cos(angle), (index % 5) / 4 - 0.3, sin(angle))
+		pieces[index] = {
+			Part = takePart("Block", Vector3.new(0.5 + index % 3 * 0.2, 0.8, 0.06), ICE, Enum.Material.Neon, 0.15),
+			CFrame = rootPart.CFrame * CFrame.new(direction * 1.6),
+			Velocity = direction * (9 + index % 4 * 3),
+			Spin = (index % 2 == 0 and 1 or -1) * (4 + index % 5),
+			Delay = 0,
+		}
+	end
+	flyPieces(pieces, 0.8, -40)
+	ESP:PlaySound(Config.Sounds.ShieldBreak)
+end
+
+function registerHit(entity, hit)
+	local kind, amount = hit.Kind or "Body", hit.Damage or 0
+	local position = hit.Position
+		or kind == "Headshot" and entity.Head and entity.Head.Position
+		or entity.RootPart and entity.RootPart.Position
+	if not position then
+		return
+	end
+	local color = KindColors[kind]
+
+	if not hit.Auto then
+		entity.LastHit = clock
+		local auto = entity.LastAuto
+		if auto and clock - auto.Time < 0.35 and abs(auto.Damage - amount) <= 1 then
+			-- the health drop arrived first: replace its plain number
+			entity.LastAuto = nil
+			if entity.Number then
+				entity.Number.Effect.Age = huge
+			end
+		elseif kind ~= "Shield" then
+			entity.Claimed = (entity.Claimed and clock < entity.ClaimedUntil and entity.Claimed or 0) + amount
+			entity.ClaimedUntil = clock + 1
+		else
+			entity.ShieldClaimedUntil = clock + 1
+		end
+	else
+		entity.LastAuto = { Time = clock, Damage = amount }
+	end
+
+	entity.Flash = 1
+	if Config.Shake then
+		shake = max(shake, kind == "Headshot" and 5 or 3)
+	end
+	if Config.Damage.Enabled and amount > 0 then
+		local current = entity.Number
+		if Config.Damage.Stack and current and current.Effect.Age < current.Effect.Life and current.Kind == kind then
+			current.Amount = current.Amount + amount
+			current.Effect.Age = 0
+			current.Label.Text = (current.Big and "" or "-") .. round(current.Amount)
+		else
+			spawnNumber(entity, amount, kind, position)
+		end
+	end
+	if Config.Damage.HitMarker then
+		spawnHitMarker(kind, position)
+	end
+	if hit.From then
+		ESP:Beam(hit.From, position, color)
+	end
+	if Config.Ghost.Enabled then
+		spawnGhost(entity, color)
+	end
+	if Config.Log.Enabled then
+		log.Push(string.format("Hit %s in the %s for %d", Pure.escape(entity.Name), KindWords[kind], round(amount)), color)
+	end
+	ESP:PlaySound(Config.Sounds[kind == "Shield" and "ShieldHit" or kind])
+	if hit.Break then
+		shatterShield(entity)
+	end
+end
+
+------------------------------------------------------------------ elimination
+
+local hiddenParts = {}
+
+local function dissolve(entity)
+	local rootPart = entity.RootPart
+	if not rootPart then
+		return
+	end
+	local palette = { rgb(143, 233, 255), WHITE, rgb(169, 139, 255) }
+	local pieces, limit = {}, Config.Elimination.MaxCubes
+	for _, part in ipairs(entity.Parts) do
+		local size = part.Size
+		local countX, countY = max(1, floor(size.X / 0.7)), max(1, floor(size.Y / 0.7))
+		for ix = 1, countX do
+			for iy = 1, countY do
+				if #pieces < limit then
+					local x, y = ((ix - 0.5) / countX - 0.5) * size.X, ((iy - 0.5) / countY - 0.5) * size.Y
+					local edge = min(size.X / countX, size.Y / countY) * 0.9
+					table.insert(pieces, {
+						Part = takePart("Block", Vector3.new(edge, edge, edge), palette[#pieces % 3 + 1], Enum.Material.Neon, 0.15),
+						CFrame = part.CFrame * CFrame.new(x, y, 0),
+						Velocity = Vector3.new(math.random(-20, 20) / 10, math.random(10, 40) / 10, math.random(-20, 20) / 10),
+						Spin = math.random(-60, 60) / 10,
+						Delay = math.random(0, 25) / 100,
+					})
+				end
+			end
+		end
+	end
+	flyPieces(pieces, 1.1, 16)
+
+	for _, object in ipairs(entity.Model:GetDescendants()) do
+		if object:IsA("BasePart") or object:IsA("Decal") then
+			hiddenParts[object] = true
+			object.LocalTransparencyModifier = 1
+		end
+	end
+
+	local bounds = entity.Bounds
+	local ground = rootPart.Position - Vector3.new(0, bounds[5] - bounds[2], 0)
+	local beam = takePart("Cylinder", Vector3.new(60, 3, 3), ICE, Enum.Material.Neon, 0.6)
+	local wave = takePart("Cylinder", Vector3.new(0.1, 2, 2), ICE, Enum.Material.Neon, 0.4)
+	-- cylinders lie along X, so stand them up
+	local upright = CFrame.Angles(0, 0, rad(90))
+	beam.CFrame = CFrame.new(ground + Vector3.new(0, 30, 0)) * upright
+	wave.CFrame = CFrame.new(ground + Vector3.new(0, 0.1, 0)) * upright
+	addEffect(0.7, function(age)
+		local out = 1 - exp(-age * 5)
+		beam.Size = Vector3.new(60, 3 * (1 - out), 3 * (1 - out))
+		beam.Transparency = 0.6 + 0.4 * age / 0.7
+		wave.Size = Vector3.new(0.1, 2 + 18 * out, 2 + 18 * out)
+		wave.Transparency = 0.4 + 0.6 * age / 0.7
+	end, function()
+		givePart("Cylinder", beam)
+		givePart("Cylinder", wave)
+	end)
+end
+
+local function buildBanner()
+	local big = look.BigDamage
+	local root = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, big and 0.72 or 0.78),
+		Size = UDim2.fromOffset(0, big and 104 or 34),
+		BackgroundColor3 = INK,
+		Visible = false,
+	}, layers.Hud)
+	new("UIGradient", {
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(0.25, 0.1),
+			NumberSequenceKeypoint.new(0.75, 0.1),
+			NumberSequenceKeypoint.new(1, 1),
+		}),
+	}, root)
+	local accent = big and KindColors.Headshot or rgb(95, 240, 180)
+	local bars = {}
+	for index, y in ipairs(big and { 0, 1 } or { 0 }) do
+		bars[index] = new("Frame", {
+			AnchorPoint = Vector2.new(0.5, y),
+			Position = UDim2.fromScale(0.5, y),
+			Size = UDim2.new(0.8, 0, 0, 2),
+			BackgroundColor3 = accent,
+		}, root)
+	end
+	local center = new("Frame", { BackgroundTransparency = 1, Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(0, 0) }, root)
+	local title, titleStroke = newText(center, big and 26 or 14, {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromOffset(0, big and -26 or 0),
+		TextColor3 = big and accent or WHITE,
+	})
+	local name, nameStroke = newText(center, 48, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(0, 16), Visible = big })
+	titleStroke.Thickness, nameStroke.Thickness = big and 3 or 1, 4
+	banner = {
+		Root = root, Bars = bars, Title = title, Name = name, Big = big,
+		Strokes = { titleStroke, nameStroke }, Scale = new("UIScale", {}, center),
+	}
+end
+
+local function showBanner(entity)
+	if banner.Effect then
+		banner.Effect.Age = huge
+	end
+	local current = banner
+	current.Title.Text = current.Big and "ELIMINATED" or "Eliminated " .. entity.Name
+	current.Name.Text = string.upper(entity.Name)
+	local width, life = current.Big and 620 or 280, 2.4
+	local effect
+	effect = addEffect(life, function(age)
+		local alpha = min(clamp01(age * 8), clamp01((life - age) * 4))
+		current.Root.Visible = true
+		current.Root.Size = UDim2.fromOffset(width * (1 - exp(-age * 12)), current.Big and 104 or 34)
+		current.Root.BackgroundTransparency = 1 - alpha
+		current.Scale.Scale = current.Big and Pure.pop(age) or 1
+		current.Title.TextTransparency, current.Name.TextTransparency = 1 - alpha, 1 - alpha
+		for _, stroke in ipairs(current.Strokes) do
+			stroke.Transparency = 1 - alpha
+		end
+		for _, bar in ipairs(current.Bars) do
+			bar.BackgroundTransparency = 1 - alpha
+		end
+	end, function()
+		if current.Effect == effect then
+			current.Root.Visible = false
+			current.Effect = nil
+		end
+	end)
+	current.Effect = effect
+end
+
+function eliminate(entity)
+	if entity.Dead then
+		return
+	end
+	entity.Dead = true
+	entity.Flash = 1
+	if not Config.Elimination.Enabled then
+		return
+	end
+	if Config.Elimination.Dissolve then
+		dissolve(entity)
+	end
+	if Config.Elimination.Banner then
+		showBanner(entity)
+	end
+	if Config.Elimination.Feed then
+		feed.Push(string.format('<font color="#5ff0b4">You</font>  +  <font color="#ff8076">%s</font>', Pure.escape(entity.Name)), rgb(255, 104, 96))
+	end
+	if Config.Log.Enabled then
+		log.Push("Eliminated " .. Pure.escape(entity.Name), WHITE)
+	end
+	if Config.Shake then
+		shake = max(shake, 8)
+	end
+	ESP:PlaySound(Config.Sounds.Elimination)
+end
+
+--------------------------------------------------------------- per-target step
+
+local raysLeft = 0
+local visibilityParams
+
+local function checkVisible(entity)
+	local head = entity.Head
+	local origin = Vector3.new(View.px, View.py, View.pz)
+	local result = Workspace:Raycast(origin, head.Position - origin, visibilityParams)
+	entity.Seen = result == nil or result.Instance:IsDescendantOf(entity.Model)
+end
+
+local function isFriendly(entity)
+	local player = entity.Player
+	return Config.TeamCheck and player ~= nil and player.Team ~= nil and player.Team == LocalPlayer.Team
+end
+
+local function setText(entity, label, key, text)
+	if label and entity.Text[key] ~= text then
+		entity.Text[key] = text
+		label.Text = text
+	end
+end
+
+local function updateFlags(entity, view)
+	local used = 0
+	for _, flag in ipairs(flags) do
+		if flag.Test(entity) then
+			used = used + 1
+			local pill = view.Pills[used]
+			if not pill then
+				local label = new("TextLabel", {
+					BackgroundColor3 = INK,
+					AutomaticSize = Enum.AutomaticSize.X,
+					Size = UDim2.fromOffset(0, 14),
+					Font = CLEAN,
+					TextSize = 10,
+					LayoutOrder = used,
+				}, view.Flags)
+				new("UIPadding", { PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5) }, label)
+				new("UICorner", { CornerRadius = UDim.new(0, 3) }, label)
+				fades(view, label, "BackgroundTransparency", 0.2)
+				fades(view, label, "TextTransparency", 0)
+				view.Alpha = nil
+				pill = { Label = label, State = {} }
+				view.Pills[used] = pill
+			end
+			put(pill.State, pill.Label, "Text", flag.Name)
+			put(pill.State, pill.Label, "TextColor3", flag.Color)
+			put(pill.State, pill.Label, "Visible", true)
+		end
+	end
+	for index = used + 1, #view.Pills do
+		put(view.Pills[index].State, view.Pills[index].Label, "Visible", false)
+	end
+end
+
+-- Ten times a second: text, flags and anything that calls your own functions
+local function slowUpdate(entity, distance)
+	entity.Friendly = isFriendly(entity)
+	if providers.Shield then
+		local value, limit = providers.Shield(entity)
+		local before = entity.Shield
+		entity.Shield, entity.MaxShield = value, max(1, limit or 100)
+		if value and before and value < before then
+			local claimed = entity.ShieldClaimedUntil and clock < entity.ShieldClaimedUntil
+			local auto = Config.Damage.Auto
+			if not claimed and (auto == "All" or auto == "Target" and entity == target) then
+				registerHit(entity, { Damage = before - value, Kind = "Shield", Auto = true })
+			end
+			if value <= 0 and entity.View then
+				shatterShield(entity)
+			end
+		end
+	end
+	if providers.Ammo then
+		entity.AmmoValue, entity.AmmoMax = providers.Ammo(entity)
+	end
+
+	local view = entity.View
+	if not view then
+		return
+	end
+	setText(entity, view.Name, "Name", entity.Name)
+	if view.Info then
+		local text = Config.Info.Distance and round(distance) .. "m" or ""
+		local weapon = nil
+		if Config.Info.Weapon then
+			if providers.Weapon then
+				weapon = providers.Weapon(entity)
+			else
+				local tool = entity.Model:FindFirstChildOfClass("Tool")
+				weapon = tool and tool.Name
+			end
+		end
+		if weapon then
+			text = text .. '  <font color="#cf96ff">' .. Pure.escape(string.upper(weapon)) .. "</font>"
+		end
+		setText(entity, view.Info, "Info", text)
+	end
+	if view.HealthText then
+		setText(entity, view.HealthText, "Health", entity.Humanoid and tostring(round(entity.Health)) or "")
+	end
+	if view.Flags then
+		updateFlags(entity, view)
+	end
+end
+
+local function lerpState(entity, index)
+	local colors = Config.Colors
+	local color = colors.Hidden[index]:Lerp(colors.Visible[index], entity.VisibleStep)
+	return color:Lerp(colors.Target[index], entity.LockStep):Lerp(WHITE, entity.FlashStep * 0.8)
+end
+
+local function updateColors(entity)
+	local visible, lock, flash = floor(entity.Visible * 20) / 20, floor(entity.Lock * 20) / 20, floor(entity.Flash * 10) / 10
+	if entity.VisibleStep ~= visible or entity.LockStep ~= lock or entity.FlashStep ~= flash then
+		entity.VisibleStep, entity.LockStep, entity.FlashStep = visible, lock, flash
+		entity.First, entity.Second = lerpState(entity, 1), lerpState(entity, 2)
+	end
+end
+
+local function updateArrow(entity, right, depth, distance)
+	local settings = Config.Arrows
+	local shown = settings.Enabled and entity.Goal == 1 and distance < settings.MaxDistance
+	local arrow = entity.Arrow
+	if not shown then
+		if arrow then
+			put(arrow.State, arrow.Root, "Visible", false)
+		end
+		return
+	end
+	if not arrow then
+		local root = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1, Size = UDim2.fromOffset(24, 24) }, layers.Hud)
+		local bars = {}
+		for side = -1, 1, 2 do -- two bars meeting at the tip
+			table.insert(bars, new("Frame", {
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromOffset(12 + side * 4.5, 10),
+				Size = UDim2.fromOffset(15, 4),
+				Rotation = side * 50,
+			}, root))
+		end
+		arrow = { Root = root, Bars = bars, State = {} }
+		entity.Arrow = arrow
+	end
+	local angle = atan2(right, depth)
+	local reach = settings.Radius + 4 * sin(clock * 4)
+	put(arrow.State, arrow.Root, "Visible", true)
+	arrow.Root.Position = UDim2.fromOffset(View.midX + sin(angle) * reach, View.midY - cos(angle) * reach)
+	put(arrow.State, arrow.Root, "Rotation", round(deg(angle)))
+	if arrow.Color ~= entity.First then
+		arrow.Color = entity.First
+		for _, bar in ipairs(arrow.Bars) do
+			bar.BackgroundColor3 = entity.First
+		end
+	end
+end
+
+local EDGES = { { 1, 2 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 1, 3 }, { 2, 4 }, { 5, 7 }, { 6, 8 }, { 1, 5 }, { 2, 6 }, { 3, 7 }, { 4, 8 } }
+local cornerX, cornerY, cornerD = {}, {}, {}
+
+local function update3DBox(entity, view)
+	local bounds = entity.Bounds
+	local basis = Pure.basis(scratchBasis, entity.RootPart.CFrame:GetComponents())
+	local index = 0
+	for sx = -1, 1, 2 do
+		for sy = -1, 1, 2 do
+			for sz = -1, 1, 2 do
+				index = index + 1
+				local a, b, c = bounds[1] + sx * bounds[4], bounds[2] + sy * bounds[5], bounds[3] + sz * bounds[6]
+				cornerX[index], cornerY[index], cornerD[index] = toLocal(
+					View,
+					basis.px + basis.rx * a + basis.ux * b + basis.lx * c,
+					basis.py + basis.ry * a + basis.uy * b + basis.ly * c,
+					basis.pz + basis.rz * a + basis.uz * b + basis.lz * c
+				)
+			end
+		end
+	end
+	for edge, pair in ipairs(EDGES) do
+		local a, b = pair[1], pair[2]
+		moveLineLocal(view.Edges[edge], cornerX[a], cornerY[a], cornerD[a], cornerX[b], cornerY[b], cornerD[b])
+	end
+end
+
+-- Camera-space data for each body part, stored flat: x, y, depth, up axis
+local function measureParts(entity)
+	local cache, halves = entity.Cache, entity.Half
+	local left, right, top, bottom = huge, -huge, huge, -huge
+	local focal, midX, midY = View.focal, View.midX, View.midY
+	for index, part in ipairs(entity.Parts) do
+		local x, y, z, r00, r01, r02, r10, r11, r12, r20, r21, r22 = part.CFrame:GetComponents()
+		local half = halves[index]
+		local cx, cy, depth = toLocal(View, x, y, z)
+		local ex, ey, ux, uy, ud = partExtents(View, half[1], half[2], half[3], r00, r01, r02, r10, r11, r12, r20, r21, r22)
+		local at = (index - 1) * 6
+		cache[at + 1], cache[at + 2], cache[at + 3] = cx, cy, depth
+		cache[at + 4], cache[at + 5], cache[at + 6] = ux, uy, ud
+		if depth > NEAR then
+			local scale = focal / depth
+			left, right = min(left, midX + (cx - ex) * scale), max(right, midX + (cx + ex) * scale)
+			top, bottom = min(top, midY - (cy + ey) * scale), max(bottom, midY - (cy - ey) * scale)
+		end
+	end
+	return left, right, top, bottom
+end
+
+local function updateSkeleton(entity, view, near)
+	local cache = entity.Cache
+	local color, thickness = WHITE, Config.Skeleton.Thickness
+	for index, bone in ipairs(entity.Bones) do
+		local line = view.Bones[index]
+		if not line then
+			line = newLine(view.Lines, thickness, color)
+			fades(view, line.Frame, "BackgroundTransparency", 0.2)
+			view.Alpha = nil
+			view.Bones[index] = line
+		end
+		if near then
+			local a, b = (bone[1] - 1) * 6, (bone[3] - 1) * 6
+			local ha, hb = bone[2], bone[4]
+			moveLineLocal(
+				line,
+				cache[a + 1] + cache[a + 4] * ha, cache[a + 2] + cache[a + 5] * ha, cache[a + 3] + cache[a + 6] * ha,
+				cache[b + 1] + cache[b + 4] * hb, cache[b + 2] + cache[b + 5] * hb, cache[b + 3] + cache[b + 6] * hb
+			)
+		else
+			hideLine(line)
+		end
+	end
+	for index = #entity.Bones + 1, #view.Bones do
+		hideLine(view.Bones[index])
+	end
+	if view.HeadDot then
+		put(view.DotState, view.HeadDot, "Visible", near)
+		if near then
+			local x, y = round(entity.HeadX), round(entity.HeadY)
+			if view.DotX ~= x or view.DotY ~= y then
+				view.DotX, view.DotY = x, y
+				view.HeadDot.Position = UDim2.fromOffset(x, y)
+			end
+		end
+	end
+end
+
+local function updateEntity(entity, dt, cursorX, cursorY)
+	if entity.Dirty then
+		scanModel(entity)
+	end
+	entity.OnScreen = false
+	local rootPart = entity.RootPart
+	if not rootPart then
+		return releaseView(entity)
+	end
+	local position = rootPart.Position
+	local right, up, depth = toLocal(View, position.X, position.Y, position.Z)
+	local distance = sqrt(right * right + up * up + depth * depth)
+	entity.Distance, entity.Right, entity.Depth = distance, right, depth
+
+	if clock >= entity.NextSlow then
+		entity.NextSlow = clock + 0.1
+		slowUpdate(entity, distance)
+	end
+
+	-- a target that misses out on this frame's ray budget is first in line next frame
+	if raysLeft > 0 and clock >= entity.NextRay and distance < Config.MaxDistance and not entity.Dead and not entity.Friendly then
+		raysLeft = raysLeft - 1
+		entity.NextRay = clock + 0.1
+		checkVisible(entity)
+	end
+
+	local goal = Config.Enabled and not entity.Dead and not entity.Friendly and distance < Config.MaxDistance and 1 or 0
+	entity.Goal = goal
+	entity.Show = ease(entity.Show, goal, goal == 1 and 7 or 14, dt)
+	entity.Flash = ease(entity.Flash, 0, 9, dt)
+	entity.Lock = ease(entity.Lock, entity == target and 1 or 0, 9, dt)
+	if entity.Seen and entity.Visible == 0 then
+		entity.ScanAge = 0
+	end
+	entity.Visible = ease(entity.Visible, entity.Seen and 1 or 0, 9, dt)
+	updateColors(entity)
+
+	if entity.Show <= 0.01 then
+		releaseView(entity)
+		return updateArrow(entity, right, depth, distance)
+	end
+
+	local near = distance < Config.DetailDistance
+	local left, rightEdge, top, bottom = huge, -huge, huge, -huge
+	if depth > NEAR or near then
+		if near then
+			left, rightEdge, top, bottom = measureParts(entity)
+			local head = (entity.HeadIndex - 1) * 6
+			if entity.Cache[head + 3] > NEAR then
+				entity.HeadX, entity.HeadY = toScreen(entity.Cache[head + 1], entity.Cache[head + 2], entity.Cache[head + 3])
+			else
+				left = huge
+			end
+		else
+			local bounds, scale = entity.Bounds, View.focal / depth
+			local x, y = toScreen(right, up + bounds[2], depth)
+			local halfWidth = max(bounds[4], bounds[6]) * scale
+			left, rightEdge, top, bottom = x - halfWidth, x + halfWidth, y - bounds[5] * scale, y + bounds[5] * scale
+			entity.HeadX, entity.HeadY = x, top + (bottom - top) * 0.1
+		end
+	end
+	local onScreen = left < View.width and rightEdge > 0 and top < View.height and bottom > 0
+	entity.OnScreen = onScreen
+	updateArrow(entity, right, onScreen and huge or depth, onScreen and huge or distance)
+	if not onScreen then
+		if entity.View then
+			showView(entity.View, false)
+		end
+		return
+	end
+
+	local view = entity.View
+	if view and view.Version ~= viewVersion then
+		releaseView(entity)
+		view = nil
+	end
+	if not view then
+		view = acquireView()
+		entity.View = view
+		entity.Text = {}
+		slowUpdate(entity, distance)
+	end
+	showView(view, true)
+	setColors(view, entity.First, entity.Second)
+
+	local dimGoal = 1
+	if Config.FOV.Enabled and Config.FOV.DimOutside then
+		local dx, dy = entity.HeadX - cursorX, entity.HeadY - cursorY
+		dimGoal = dx * dx + dy * dy <= ESP.FOVRadius * ESP.FOVRadius and 1 or 0.35
+	end
+	entity.Dim = ease(entity.Dim, dimGoal, 10, dt)
+	-- fades out over the last fifth of the range instead of popping
+	local far = clamp01((1 - distance / Config.MaxDistance) * 5)
+	setAlpha(view, entity.Show * entity.Dim * far)
+
+	-- children are laid out relative to Root, so moving a target is two writes
+	local pad = Config.Padding
+	local grow = entity.Dead and 1 or 0.55 + 0.45 * entity.Show
+	local width, height = max(6, rightEdge - left + pad * 2) * grow, max(8, bottom - top + pad * 2) * grow
+	local x, y = round((left + rightEdge) / 2 - width / 2), round((top + bottom) / 2 - height / 2)
+	width, height = round(width), round(height)
+	if view.X ~= x or view.Y ~= y then
+		view.X, view.Y = x, y
+		view.Root.Position = UDim2.fromOffset(x, y)
+	end
+	if view.Width ~= width or view.Height ~= height then
+		view.Width, view.Height = width, height
+		view.Root.Size = UDim2.fromOffset(width, height)
+	end
+
+	if view.Health then
+		showBar(view.Health, entity.Humanoid ~= nil)
+		local fraction = clamp01(entity.Health / entity.MaxHealth)
+		if fraction < entity.HealthShown and entity.HealthTrail <= entity.HealthShown + 0.01 then
+			entity.TrailWait = 0.35
+		end
+		entity.HealthShown = ease(entity.HealthShown, fraction, 18, dt)
+		entity.TrailWait = entity.TrailWait - dt
+		if entity.TrailWait <= 0 or entity.HealthTrail < entity.HealthShown then
+			entity.HealthTrail = max(entity.HealthShown, ease(entity.HealthTrail, entity.HealthShown, 5, dt))
+		end
+		local shown = view.Health.Value
+		setBar(view.Health, entity.HealthShown, Config.Health.Trail and entity.HealthTrail or 0)
+		if shown ~= view.Health.Value then
+			view.Health.Fill.BackgroundColor3 = rgb(Pure.healthColor(view.Health.Value))
+			if view.HealthText and not look.TopBars then
+				view.HealthText.Position = UDim2.new(0, -12, 1 - view.Health.Value, 0)
+			end
+		end
+	end
+	if view.Shield then
+		showBar(view.Shield, entity.Shield ~= nil)
+		if entity.Shield then
+			entity.ShieldShown = ease(entity.ShieldShown, clamp01(entity.Shield / entity.MaxShield), 16, dt)
+			setBar(view.Shield, entity.ShieldShown, 0)
+		end
+	end
+	if view.Ammo then
+		showBar(view.Ammo, entity.AmmoValue ~= nil)
+		if entity.AmmoValue then
+			setBar(view.Ammo, entity.AmmoValue / max(1, entity.AmmoMax or 1), 0)
+		end
+	end
+
+	if view.Scan then
+		local age = entity.ScanAge
+		if age and age < 0.7 then
+			entity.ScanAge = age + dt
+			put(view.ScanState, view.Scan, "Visible", true)
+			view.Scan.Position = UDim2.fromScale(0, age / 0.7 * 0.88)
+			view.Scan.BackgroundTransparency = age / 0.7
+			view.Scan.BackgroundColor3 = entity.First
+		else
+			put(view.ScanState, view.Scan, "Visible", false)
+		end
+	end
+
+	if view.Edges then
+		update3DBox(entity, view)
+	end
+	if view.Bones then
+		updateSkeleton(entity, view, near)
+	end
+	if view.LookLine then
+		local head = entity.Head
+		moveLineWorld(view.LookLine, head.Position, head.Position + head.CFrame.LookVector * Config.LookLine.Length)
+	end
+	if view.Tracer then
+		local origin = Config.Tracer.Origin
+		local fromX = origin == "Cursor" and cursorX or View.midX
+		local fromY = origin == "Cursor" and cursorY or origin == "Center" and View.midY or View.height
+		moveLine(view.Tracer, fromX, fromY, x + width / 2, y + height)
+	end
+end
+
+------------------------------------------------------------------------- chams
+
+local nextChams = 0
+
+local function nearer(a, b)
+	return (a.Distance or huge) < (b.Distance or huge)
+end
+
+local function stepChams()
+	-- the engine only draws a limited number of highlights: keep them on the nearest
+	if clock >= nextChams then
+		nextChams = clock + 0.25
+		local order = {}
+		for _, entity in ipairs(entityList) do
+			entity.WantsChams = false
+			if Config.Chams.Enabled and entity.View and entity.OnScreen then
+				table.insert(order, entity)
+			end
+		end
+		table.sort(order, nearer)
+		for index = 1, min(#order, Config.Chams.Max) do
+			order[index].WantsChams = true
+		end
+	end
+	for _, entity in ipairs(entityList) do
+		local highlight = entity.Highlight
+		local shown = entity.WantsChams and entity.View ~= nil and entity.Show > 0.01
+		if shown and not highlight then
+			highlight = new("Highlight", {
+				Adornee = entity.Model,
+				DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+				Enabled = false,
+			}, highlightFolder)
+			entity.Highlight, entity.ChamState = highlight, {}
+		end
+		if highlight then
+			local state = entity.ChamState
+			put(state, highlight, "Enabled", shown == true)
+			if shown then
+				local alpha = entity.View.Alpha or 1
+				local fill = Config.Chams.FillTransparency * (1 - 0.6 * entity.FlashStep)
+				put(state, highlight, "FillColor", entity.Second)
+				put(state, highlight, "OutlineColor", entity.First)
+				put(state, highlight, "FillTransparency", 1 - (1 - fill) * alpha)
+				put(state, highlight, "OutlineTransparency", 1 - (1 - Config.Chams.OutlineTransparency) * alpha)
+			end
+		end
+	end
+end
+
+------------------------------------------------------------- FOV ring and lock
+
+local fov, lockRing
+ESP.FOVRadius = 0
+
+local function threeColors(colors)
+	return ColorSequence.new({
+		ColorSequenceKeypoint.new(0, colors[1]),
+		ColorSequenceKeypoint.new(0.5, colors[2] or colors[1]),
+		ColorSequenceKeypoint.new(1, colors[3] or colors[1]),
+	})
+end
+
+local function buildFov()
+	if fov then
+		fov.Root:Destroy()
+		fov.Snap.Frame:Destroy()
+		fov = nil
+	end
+	if not Config.FOV.Enabled then
+		return
+	end
+	local settings = Config.FOV
+	local root = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1 }, layers.Fov)
+	fov = { Root = root, State = {}, Gradients = {}, Radius = 0, Kick = 0, Blend = 0 }
+
+	if settings.Fill then
+		local fill = holder(root, "Fill")
+		fill.BackgroundTransparency = 0
+		fill.BackgroundColor3 = WHITE
+		new("UICorner", { CornerRadius = UDim.new(1, 0) }, fill)
+		table.insert(fov.Gradients, new("UIGradient", { Transparency = NumberSequence.new(0.84, 1) }, fill))
+	end
+
+	local comet = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0),
+		NumberSequenceKeypoint.new(0.45, 0.6),
+		NumberSequenceKeypoint.new(0.6, 1),
+		NumberSequenceKeypoint.new(1, 1),
+	})
+	local function ring(thickness, transparency)
+		local circle = newCircle(root, thickness, transparency)
+		circle.Frame.Position = UDim2.fromScale(0.5, 0.5)
+		circle.Frame.Size = UDim2.fromScale(1, 1)
+		if settings.Style == "Comet" then
+			circle.Gradient.Transparency = comet
+		end
+		table.insert(fov.Gradients, circle.Gradient)
+	end
+
+	if settings.Glow then
+		ring(settings.Thickness + 10, 0.92)
+		ring(settings.Thickness + 5, 0.82)
+	end
+	if settings.Style == "Segments" then
+		-- positioned by scale, so spinning is one Rotation write on the parent
+		fov.Dial = holder(root, "Dial")
+		fov.Segments = {}
+		for index = 1, 32 do
+			local angle = (index - 1) / 32 * 360
+			fov.Segments[index] = new("Frame", {
+				AnchorPoint = Vector2.new(0.5, 0.5),
+				Position = UDim2.fromScale(0.5 + cos(rad(angle)) * 0.5, 0.5 + sin(rad(angle)) * 0.5),
+				Size = UDim2.fromOffset(settings.Thickness, 12),
+				Rotation = angle,
+			}, fov.Dial)
+		end
+	else
+		ring(settings.Thickness, 0)
+	end
+	fov.Snap = newLine(layers.Fov, max(1, settings.Thickness - 1))
+	fov.SnapGradient = new("UIGradient", { Transparency = NumberSequence.new(0.85, 0.1) }, fov.Snap.Frame)
+end
+
+local function paintFov(blend)
+	local colors = {}
+	for index = 1, 3 do
+		local idle = Config.FOV.Colors[index] or Config.FOV.Colors[1]
+		colors[index] = idle:Lerp(Config.FOV.TargetColors[index] or Config.FOV.TargetColors[1], blend)
+	end
+	local sequence = Config.FOV.Style == "Solid" and ColorSequence.new(colors[1]) or threeColors(colors)
+	for _, gradient in ipairs(fov.Gradients) do
+		gradient.Color = sequence
+	end
+	fov.SnapGradient.Color = sequence
+	for index, segment in ipairs(fov.Segments or {}) do
+		local t = abs((index - 1) / 16 - 1) -- there and back, so the loop has no seam
+		segment.BackgroundColor3 = t < 0.5 and colors[1]:Lerp(colors[2], t * 2) or colors[2]:Lerp(colors[3], t * 2 - 1)
+	end
+end
+
+local function pickTarget(x, y, radius)
+	local settings = Config.FOV
+	if manualTarget then
+		return not manualTarget.Dead and manualTarget or nil
+	end
+	if not (settings.Enabled and settings.AutoTarget) then
+		return nil
+	end
+	local best, bestDistance = nil, radius * radius
+	for _, entity in ipairs(entityList) do
+		if entity.OnScreen and entity.Goal == 1 and (entity.Seen or not settings.RequireVisible) then
+			local dx, dy = entity.HeadX - x, entity.HeadY - y
+			local distance = dx * dx + dy * dy
+			if distance <= bestDistance then
+				best, bestDistance = entity, distance
+			end
+		end
+	end
+	return best
+end
+
+local function stepFov(dt, x, y)
+	local settings = Config.FOV
+	local radius = settings.Unit == "Degrees" and tan(rad(settings.Radius)) * View.focal or settings.Radius
+	ESP.FOVRadius = radius
+
+	local before = target
+	target = pickTarget(x, y, radius)
+	if not fov then
+		return
+	end
+	if target and target ~= before then
+		fov.Kick = 1
+	end
+	fov.Kick = ease(fov.Kick, 0, 8, dt)
+	fov.Radius = ease(fov.Radius, radius, 12, dt)
+	fov.Blend = ease(fov.Blend, target and 1 or 0, 8, dt)
+
+	local blend = floor(fov.Blend * 20) / 20
+	if fov.Painted ~= blend then
+		fov.Painted = blend
+		paintFov(blend)
+	end
+	local pulse = settings.Pulse and sin(clock * 2.2) * 1.5 or 0
+	local size = round((fov.Radius + pulse - 14 * fov.Kick) * 2)
+	if fov.Size ~= size then
+		fov.Size = size
+		fov.Root.Size = UDim2.fromOffset(size, size)
+	end
+	local cx, cy = round(x), round(y)
+	if fov.X ~= cx or fov.Y ~= cy then
+		fov.X, fov.Y = cx, cy
+		fov.Root.Position = UDim2.fromOffset(cx, cy)
+	end
+	put(fov.State, fov.Root, "Visible", Config.Enabled)
+	local angle = round(clock * settings.Spin * (1 + fov.Blend)) % 360
+	if settings.Spin ~= 0 and fov.Angle ~= angle then
+		fov.Angle = angle
+		for _, gradient in ipairs(fov.Gradients) do
+			gradient.Rotation = angle
+		end
+		if fov.Dial then
+			fov.Dial.Rotation = angle
+		end
+	end
+
+	if settings.Snapline and target and target.OnScreen and Config.Enabled then
+		local dx, dy = target.HeadX - x, target.HeadY - y
+		local length = sqrt(dx * dx + dy * dy)
+		moveLine(fov.Snap, x, y, x + dx * min(1, fov.Blend * 1.05), y + dy * min(1, fov.Blend * 1.05))
+		if length < 2 then
+			hideLine(fov.Snap)
+		end
+	else
+		hideLine(fov.Snap)
+	end
+end
+
+local function buildLock()
+	local outer, inner = newCircle(layers.Hud, 2, 0), newCircle(layers.Hud, 1, 0.3)
+	local gap = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0),
+		NumberSequenceKeypoint.new(0.3, 0),
+		NumberSequenceKeypoint.new(0.42, 1),
+		NumberSequenceKeypoint.new(0.58, 1),
+		NumberSequenceKeypoint.new(0.7, 0),
+		NumberSequenceKeypoint.new(1, 0),
+	})
+	outer.Gradient.Transparency, inner.Gradient.Transparency = gap, gap
+	outer.Frame.Visible, inner.Frame.Visible = false, false
+	lockRing = { outer, inner }
+end
+
+local function stepLock()
+	local shown = Config.Lock.Enabled and target ~= nil and target.OnScreen and target.View ~= nil
+	for index, circle in ipairs(lockRing) do
+		put(circle.State, circle.Frame, "Visible", shown)
+		if shown then
+			local open = 1 - target.Lock
+			local base = max(12, View.focal / max(1, target.Depth) * 0.95)
+			local size = round((base * (index == 1 and 1.25 or 1.05) + open * 40) * 2)
+			circle.Frame.Position = UDim2.fromOffset(target.HeadX, target.HeadY)
+			if circle.Size ~= size then
+				circle.Size = size
+				circle.Frame.Size = UDim2.fromOffset(size, size)
+			end
+			circle.Gradient.Rotation = (index == 1 and 1 or -1) * (clock * 120 % 360)
+			put(circle.State, circle.Stroke, "Color", index == 1 and target.First or WHITE)
+		end
+	end
+end
+
+------------------------------------------------------- radar, watermark, throw
+
+local radar, watermark, throw
+
+local function buildHud()
+	log = newToasts(layers.Hud, {
+		AnchorPoint = Vector2.new(0, 0), BackgroundTransparency = 1, Position = UDim2.new(0, 16, 0, Config.Radar.Size + 76), Size = UDim2.fromOffset(300, 120),
+	}, 21, 5, 6)
+	feed = newToasts(layers.Hud, {
+		AnchorPoint = Vector2.new(1, 0), BackgroundTransparency = 1, Position = UDim2.new(1, -16, 0, 88), Size = UDim2.fromOffset(300, 120),
+	}, 25, 5, 6)
+	buildBanner()
+	buildLock()
+
+	if Config.Radar.Enabled then
+		local size = Config.Radar.Size
+		local root = new("Frame", {
+			Position = UDim2.fromOffset(16, 60), Size = UDim2.fromOffset(size, size), BackgroundColor3 = INK, BackgroundTransparency = 0.25,
+		}, layers.Hud)
+		new("UICorner", { CornerRadius = UDim.new(1, 0) }, root)
+		local edge = new("UIStroke", { Color = WHITE, Thickness = 1.5 }, root)
+		new("UIGradient", { Color = ColorSequence.new(Config.Colors.Visible[1], Config.Colors.Visible[2]), Rotation = 45 }, edge)
+		for _, scale in ipairs({ 0.33, 0.66 }) do
+			local circle = newCircle(root, 1, 0.85)
+			circle.Frame.Position, circle.Frame.Size = UDim2.fromScale(0.5, 0.5), UDim2.fromScale(scale, scale)
+		end
+		local sweep = holder(root, "Sweep")
+		local hand = new("Frame", {
+			AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(0.5, -2, 0, 2), BackgroundColor3 = Config.Colors.Visible[1],
+		}, sweep)
+		new("UIGradient", { Transparency = NumberSequence.new(1, 0.2) }, hand)
+		new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(6, 6), BackgroundColor3 = WHITE, Rotation = 45 }, root)
+		radar = { Root = root, Sweep = sweep, Next = 0 }
+	end
+
+	if Config.Watermark.Enabled then
+		local root = new("TextLabel", {
+			AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, 60), Size = UDim2.fromOffset(0, 22), AutomaticSize = Enum.AutomaticSize.X,
+			BackgroundColor3 = INK, BackgroundTransparency = 0.15, Font = CLEAN, TextSize = 12, TextColor3 = WHITE, Text = "",
+		}, layers.Hud)
+		new("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, root)
+		new("UICorner", { CornerRadius = UDim.new(0, 4) }, root)
+		local stroke = new("UIStroke", { Color = WHITE, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, root)
+		new("UIGradient", { Color = threeColors(Config.FOV.Colors) }, stroke)
+		watermark = { Root = root, Next = 0, Frames = 0, Time = 0 }
+	end
+end
+
+local function stepRadar()
+	if not radar or clock < radar.Next then
+		return
+	end
+	radar.Next = clock + 1 / 30
+	radar.Sweep.Rotation = clock * 90 % 360
+	local size, range = Config.Radar.Size, Config.Radar.Range
+	-- flat forward direction, so looking up or down does not shrink the map
+	local lx, lz = View.lx, View.lz
+	local length = sqrt(lx * lx + lz * lz)
+	if length < 0.01 then
+		return
+	end
+	lx, lz = lx / length, lz / length
+	for _, entity in ipairs(entityList) do
+		local shown = entity.Goal == 1 and entity.Distance < range and entity.RootPart ~= nil
+		local dot = entity.Dot
+		if shown and not dot then
+			dot = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(6, 6) }, radar.Root)
+			new("UICorner", { CornerRadius = UDim.new(1, 0) }, dot)
+			entity.Dot, entity.DotState = dot, {}
+		end
+		if dot then
+			put(entity.DotState, dot, "Visible", shown)
+			if shown then
+				local position = entity.RootPart.Position
+				local dx, dz = position.X - View.px, position.Z - View.pz
+				local forward, side = dx * lx + dz * lz, dz * lx - dx * lz
+				local x, y = round(size / 2 + side / range * (size / 2 - 5)), round(size / 2 - forward / range * (size / 2 - 5))
+				put(entity.DotState, dot, "Position", UDim2.fromOffset(x, y))
+				put(entity.DotState, dot, "BackgroundColor3", entity.First)
+			end
+		end
+	end
+end
+
+local function stepWatermark(dt)
+	if not watermark then
+		return
+	end
+	watermark.Frames, watermark.Time = watermark.Frames + 1, watermark.Time + dt
+	if clock >= watermark.Next then
+		watermark.Next = clock + 0.5
+		watermark.Root.Text = string.format("%s  |  %d fps  |  %d ms", Config.Watermark.Text, round(watermark.Frames / max(0.001, watermark.Time)), round(LocalPlayer:GetNetworkPing() * 1000))
+		watermark.Frames, watermark.Time = 0, 0
+	end
+end
+
+local function throwBlocked(ax, ay, az, bx, by, bz)
+	local result = Workspace:Raycast(Vector3.new(ax, ay, az), Vector3.new(bx - ax, by - ay, bz - az), visibilityParams)
+	if result then
+		return result.Position.X, result.Position.Y, result.Position.Z
+	end
+end
+
+local function stepThrow()
+	local origin, velocity, gravity
+	if throw and Config.Enabled and Config.Trajectory.Enabled then
+		origin, velocity, gravity = throw.Source()
+	end
+	if not throw then
+		return
+	end
+	if not origin then
+		if throw.Points then
+			throw.Points = nil
+			for _, line in ipairs(throw.Lines) do
+				hideLine(line)
+			end
+			throw.Ring.CFrame = AWAY
+		end
+		return
+	end
+	if clock >= throw.Next then -- the raycasts run at 20 Hz, drawing at full rate
+		throw.Next = clock + 0.05
+		local landed
+		throw.Points, landed = Pure.simulateThrow(origin.X, origin.Y, origin.Z, velocity.X, velocity.Y, velocity.Z, gravity or Workspace.Gravity, 0.06, 50, throwBlocked)
+		local last = throw.Points[#throw.Points]
+		throw.Ring.CFrame = landed and CFrame.new(last[1], last[2] + 0.1, last[3]) * CFrame.Angles(0, 0, rad(90)) or AWAY
+	end
+	for index = 1, max(#throw.Points - 1, #throw.Lines) do
+		local a, b = throw.Points[index], throw.Points[index + 1]
+		local line = throw.Lines[index]
+		if a and b then
+			if not line then
+				line = newLine(layers.Lines, 2, rgb(255, 178, 125))
+				throw.Lines[index] = line
+			end
+			local ax, ay, ad = toLocal(View, a[1], a[2], a[3])
+			local bx, by, bd = toLocal(View, b[1], b[2], b[3])
+			moveLineLocal(line, ax, ay, ad, bx, by, bd)
+			-- dashes crawl along the path
+			put(line, line.Frame, "BackgroundTransparency", (index + floor(clock * 12)) % 3 == 0 and 0.75 or 0.1)
+		else
+			hideLine(line)
+		end
+	end
+end
+
+-------------------------------------------------------------------- frame step
+
+local function readCamera()
+	local camera = Workspace.CurrentCamera
+	local size = camera.ViewportSize
+	Pure.basis(View, camera.CFrame:GetComponents())
+	View.width, View.height = size.X, size.Y
+	View.midX, View.midY = size.X / 2, size.Y / 2
+	View.focal = size.Y / 2 / tan(rad(camera.FieldOfView) / 2)
+end
+
+local function step(dt)
+	clock = clock + dt
+	raysLeft = 8
+	readCamera()
+	local x, y = View.midX, View.midY
+	if Config.FOV.Follow == "Cursor" or Config.Tracer.Origin == "Cursor" then
+		local cursor = UserInputService:GetMouseLocation()
+		x, y = cursor.X, cursor.Y
+	end
+	local fovX, fovY = x, y
+	if Config.FOV.Follow == "Center" then
+		fovX, fovY = View.midX, View.midY
+	end
+
+	-- backwards, because a model leaving the world removes itself from the list
+	for index = #entityList, 1, -1 do
+		updateEntity(entityList[index], dt, x, y)
+	end
+	stepFov(dt, fovX, fovY)
+	stepLock()
+	stepChams()
+	stepEffects(dt)
+	stepRadar()
+	stepWatermark(dt)
+	stepThrow()
+	log.Step(dt)
+	feed.Step(dt)
+
+	if shake > 0 then
+		shake = ease(shake, 0, 10, dt)
+		shakeRoot.Position = UDim2.fromOffset(shake * sin(clock * 90), shake * cos(clock * 70))
+	end
+end
+
+-------------------------------------------------------------------- public API
+
+local STEP_NAME = "EspStep"
+
+local function merge(into, from)
+	for key, value in pairs(from) do
+		-- colour lists are replaced whole; option groups are merged
+		if type(value) == "table" and type(into[key]) == "table" and #value == 0 then
+			merge(into[key], value)
+		else
+			into[key] = value
+		end
+	end
+end
+
+local function clearHud()
+	-- finish running effects first so nothing points at destroyed labels
+	for index = #effects, 1, -1 do
+		effects[index].Finish()
+		effects[index] = nil
+	end
+	for _, kind in ipairs({ "NumberMixed", "NumberCS2", "NumberFortnite", "Burst", "Marker", "BeamLines" }) do
+		pools[kind] = nil
+	end
+	for _, layer in pairs(layers) do
+		layer:ClearAllChildren()
+	end
+	for _, entity in ipairs(entityList) do
+		entity.View, entity.Arrow, entity.Dot, entity.Number = nil, nil, nil, nil
+		entity.VisibleStep = nil
+	end
+	viewPool, viewCount = {}, 0
+	viewVersion = viewVersion + 1
+	radar, watermark, fov, banner = nil, nil, nil, nil
+	if throw then
+		throw.Lines, throw.Points = {}, nil
+	end
+end
+
+local function rebuild()
+	look = Looks[Config.Look]
+	assert(look, "unknown Look: " .. tostring(Config.Look))
+	clearHud()
+	buildHud()
+	buildFov()
+end
+
+local function refreshFilter()
+	visibilityParams.FilterDescendantsInstances = { LocalPlayer.Character, worldFolder }
+end
+
+function ESP:Start(options)
+	assert(not started, "ESP is already running")
+	merge(Config, options or {})
+
+	gui = new("ScreenGui", {
+		Name = "ESP",
+		IgnoreGuiInset = true,
+		ResetOnSpawn = false,
+		DisplayOrder = 1000,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	}, gethui and gethui() or LocalPlayer:WaitForChild("PlayerGui"))
+	shakeRoot = holder(gui, "Shake")
+	for _, name in ipairs({ "Fov", "Lines", "Boxes", "Hud", "Effects" }) do
+		layers[name] = holder(shakeRoot, name)
+	end
+	highlightFolder = new("Folder", { Name = "Chams" }, gui)
+	soundFolder = new("Folder", { Name = "EspSounds" }, SoundService)
+	worldFolder = new("Folder", { Name = "EspWorld" }, Workspace)
+	visibilityParams = RaycastParams.new()
+	visibilityParams.FilterType = Enum.RaycastFilterType.Exclude
+	refreshFilter()
+
+	started = true
+	rebuild()
+
+	local preload = {}
+	for _, event in ipairs({ "Body", "Headshot", "ShieldHit", "ShieldBreak", "Elimination" }) do
+		table.insert(preload, soundFor(Config.Sounds[event]))
+	end
+	task.spawn(function()
+		ContentProvider:PreloadAsync(preload)
+	end)
+
+	table.insert(connections, LocalPlayer.CharacterAdded:Connect(function(character)
+		visibilityParams.FilterDescendantsInstances = { character, worldFolder }
+	end))
+	table.insert(connections, Players.PlayerAdded:Connect(trackPlayer))
+	table.insert(connections, Players.PlayerRemoving:Connect(untrackPlayer))
+	for _, player in ipairs(Players:GetPlayers()) do
+		trackPlayer(player)
+	end
+	-- just after the camera moves, so boxes do not trail a frame behind
+	RunService:BindToRenderStep(STEP_NAME, Enum.RenderPriority.Camera.Value + 1, step)
+	return self
+end
+
+-- ESP:Set("Box.Style", "3D") or ESP:Set("FOV", { Radius = 200, Style = "Comet" })
+function ESP:Set(path, value)
+	local group, key = Config, nil
+	for name in string.gmatch(path, "[^%.]+") do
+		if key then
+			group = group[key]
+		end
+		assert(type(group) == "table" and group[name] ~= nil, "unknown setting: " .. path)
+		key = name
+	end
+	if type(value) == "table" and #value == 0 then
+		merge(group[key], value)
+	else
+		group[key] = value
+	end
+	if not started then
+		return
+	end
+	local section = string.match(path, "^[^%.]+")
+	if section == "FOV" then
+		if key ~= "Radius" and key ~= "Spin" then
+			buildFov()
+		end
+	elseif section == "Colors" then
+		for _, entity in ipairs(entityList) do
+			entity.VisibleStep = nil
+		end
+	elseif type(Config[section]) == "table" and section ~= "Sounds" and section ~= "Elimination" or section == "Look" then
+		rebuild()
+	end
+end
+
+function ESP:Get(path)
+	local value = Config
+	for name in string.gmatch(path, "[^%.]+") do
+		value = value[name]
+	end
+	return value
+end
+
+-- Tracks an NPC, dummy or item. Players are tracked automatically.
+function ESP:Add(model, options)
+	assert(started, "call ESP:Start() first")
+	addEntity(model, options)
+end
+
+function ESP:Remove(model)
+	removeEntity(model)
+end
+
+-- Name, a test run ten times a second per target, and an optional colour
+function ESP:Flag(name, test, color)
+	for index, flag in ipairs(flags) do
+		if flag.Name == name then
+			table.remove(flags, index)
+			break
+		end
+	end
+	if test then
+		table.insert(flags, { Name = name, Test = test, Color = color or WHITE })
+	end
+end
+
+-- "Shield" and "Ammo" return value, max. "Weapon" returns a name.
+function ESP:Provide(kind, source)
+	assert(kind == "Shield" or kind == "Ammo" or kind == "Weapon", "unknown provider: " .. tostring(kind))
+	providers[kind] = source
+end
+
+-- hit: { Damage, Kind = "Body"|"Headshot"|"Shield", Position, From, Break }
+function ESP:Hit(subject, hit)
+	local entity = resolve(subject)
+	if started and entity and not entity.Dead then
+		registerHit(entity, hit)
+	end
+end
+
+function ESP:Eliminate(subject)
+	local entity = resolve(subject)
+	if started and entity then
+		eliminate(entity)
+	end
+end
+
+-- Locks onto a target until cleared with nil, overriding the FOV ring's pick
+function ESP:SetTarget(subject)
+	manualTarget = resolve(subject)
+end
+
+function ESP:GetTarget()
+	return target and target.Model or nil
+end
+
+-- source() returns origin, velocity and optionally gravity, or nil to hide
+function ESP:SetTrajectory(source)
+	assert(started, "call ESP:Start() first")
+	if throw then
+		for _, line in ipairs(throw.Lines) do
+			line.Frame:Destroy()
+		end
+		givePart("Cylinder", throw.Ring)
+		throw = nil
+	end
+	if source then
+		local ring = takePart("Cylinder", Vector3.new(0.1, 7, 7), rgb(255, 157, 92), Enum.Material.Neon, 0.6)
+		ring.CFrame = AWAY
+		throw = { Source = source, Lines = {}, Ring = ring, Next = 0 }
+	end
+end
+
+function ESP:Stats()
+	return { Targets = #entityList, Views = viewCount, Effects = #effects }
+end
+
+function ESP:Unload()
+	if not started then
+		return
+	end
+	started = false
+	RunService:UnbindFromRenderStep(STEP_NAME)
+	for _, connection in ipairs(connections) do
+		connection:Disconnect()
+	end
+	for _, connection in pairs(playerConnections) do
+		connection:Disconnect()
+	end
+	for index = #entityList, 1, -1 do
+		removeEntity(entityList[index].Model)
+	end
+	for part in pairs(hiddenParts) do
+		part.LocalTransparencyModifier = 0
+	end
+	gui:Destroy()
+	soundFolder:Destroy()
+	worldFolder:Destroy()
+	connections, playerConnections, hiddenParts = {}, {}, {}
+	effects, pools, sounds, layers, viewPool = {}, {}, {}, {}, {}
+	throw, target, manualTarget = nil, nil, nil
+end
+
+ESP:Flag("VISIBLE", function(entity)
+	return entity.Seen
+end, rgb(95, 240, 180))
+ESP:Flag("TARGET", function(entity)
+	return entity == target
+end, rgb(255, 201, 77))
+ESP:Flag("LOW HP", function(entity)
+	return entity.Humanoid ~= nil and entity.Health / entity.MaxHealth < 0.35
+end, rgb(255, 128, 118))
+
+-- running the loader twice replaces the first copy
+local shared = getgenv and getgenv() or _G
+if shared.EspLibrary then
+	shared.EspLibrary:Unload()
+end
+shared.EspLibrary = ESP
+
+return ESP
