@@ -1,10 +1,11 @@
--- ESP library. Usage: local ESP = loadstring(game:HttpGet(ESP_URL))(); ESP:Start()
+-- rev.hook esp. Usage: local ESP = loadstring(game:HttpGet(ESP_URL))(); ESP:Start()
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local SoundService = game:GetService("SoundService")
 local ContentProvider = game:GetService("ContentProvider")
+local HttpService = game:GetService("HttpService")
 local Workspace = game:GetService("Workspace")
 local LocalPlayer = Players.LocalPlayer
 
@@ -12,80 +13,179 @@ local floor, abs, max, min, exp, sqrt = math.floor, math.abs, math.max, math.min
 local sin, cos, rad, deg, atan2, tan, huge = math.sin, math.cos, math.rad, math.deg, math.atan2, math.tan, math.huge
 
 local rgb = Color3.fromRGB
-local WHITE, INK = rgb(255, 255, 255), rgb(11, 14, 20)
+local WHITE, INK = rgb(255, 255, 255), rgb(12, 12, 12)
+local function grey(level)
+	return rgb(level, level, level)
+end
 
 ---------------------------------------------------------------------- settings
 
 local Config = {
 	Enabled = true,
-	Look = "Mixed", -- "Mixed" | "CS2" | "Fortnite"
-	TeamCheck = true,
-	MaxDistance = 1500,
-	DetailDistance = 300, -- studs; past this: box from cached size, no skeleton
+	Look = "Mixed", -- a preset: setting it overwrites fonts, sizes and bar sides
+	TeamCheck = true, -- true hides teammates; false shows them with the Friendly group
+	MaxDistance = 1500, -- studs
+	DetailDistance = 300, -- studs; past this: box from cached size
 	Padding = 4,
-	Shake = true,
+	Units = "Meters",
+	Shake = 1, -- 0 turns it off
+	AnimationSpeed = 1,
+	RefreshRate = 10, -- text, flags and provider updates per second
+	RaysPerFrame = 8,
 
-	-- { start, end } of the gradient for each state
+	-- Any Color set to false follows the target's colour, picked by Mode
 	Colors = {
-		Hidden = { rgb(255, 104, 96), rgb(255, 70, 150) },
-		Visible = { rgb(70, 232, 170), rgb(70, 170, 255) },
-		Target = { rgb(255, 196, 64), rgb(255, 110, 60) },
+		Mode = "State",
+		TargetTint = true,
+		HitFlash = true,
+		Hidden = { grey(125), grey(60) },
+		Visible = { grey(225), grey(140) },
+		Target = { WHITE, grey(205) },
+		Static = { WHITE, grey(150) },
+		Near = WHITE,
+		Far = grey(80),
+		RainbowSpeed = 0.15,
 	},
 
-	Box = { Enabled = true, Style = "Corner", Fill = true, Scan = true }, -- "Corner" | "Full" | "3D"
-	Chams = { Enabled = true, FillTransparency = 0.65, OutlineTransparency = 0, Max = 30 },
-	Skeleton = { Enabled = true, Thickness = 1, HeadDot = true },
-	Health = { Enabled = true, Trail = true, Number = true },
-	Shield = { Enabled = true },
-	Ammo = { Enabled = true },
-	Name = { Enabled = true },
-	Info = { Enabled = true, Distance = true, Weapon = true },
-	Flags = { Enabled = true },
-	LookLine = { Enabled = false, Length = 6 },
-	Tracer = { Enabled = false, Origin = "Cursor" }, -- "Cursor" | "Center" | "Bottom"
-	Lock = { Enabled = true },
-	Arrows = { Enabled = true, Radius = 220, MaxDistance = 500 },
+	Box = {
+		Enabled = true, Style = "Corner", Fit = "Body", Color = false, Thickness = 2, CornerLength = 0.22, Rounding = 0,
+		Outline = true, OutlineColor = INK, Fill = true, FillTop = 0.8, FillBottom = 0.96, GradientRotation = 90, GradientSpin = 0, Scan = true,
+	},
+	Chams = { Enabled = true, Mode = "Always", FillColor = false, OutlineColor = false, FillTransparency = 0.65, OutlineTransparency = 0, Pulse = 0, Max = 30 },
+	Skeleton = { Enabled = true, Color = WHITE, Thickness = 1, Transparency = 0.2, HeadDot = true, HeadDotSize = 5, MaxDistance = 150 },
+	Health = {
+		Enabled = true, Side = "Left", Thickness = 5, Segments = 0, Trail = true, HideFull = false,
+		LowColor = grey(95), MidColor = grey(170), HighColor = grey(245),
+		Number = true, NumberStyle = "Value", Font = "LuckiestGuy", TextSize = 13, Stroke = 2,
+	},
+	Shield = { Enabled = true, Side = "Bottom", Thickness = 5, Segments = 0, Color = grey(160) },
+	Ammo = { Enabled = true, Side = "Bottom", Thickness = 4, Segments = 0, Color = grey(110) },
+	-- Format tokens: {name} {user} {distance} {health} {maxhealth} {percent} {shield} {weapon} {team} {group}
+	Name = { Enabled = true, Side = "Top", Format = "{name}", Case = "Normal", Color = WHITE, Font = "LuckiestGuy", TextSize = 18, Stroke = 2 },
+	Info = { Enabled = true, Side = "Bottom", Format = "{distance}  {weapon}", Case = "Upper", Color = WHITE, WeaponColor = grey(165), Font = "LuckiestGuy", TextSize = 15, Stroke = 2 },
+	Text = { ScaleWithDistance = false, FullSizeUntil = 60, MinScale = 0.6 },
+	Flags = { Enabled = true, Side = "Right", Font = "GothamBold", TextSize = 10, Max = 6, Background = true },
+	LookLine = { Enabled = false, Length = 6, Thickness = 1, Color = false },
+	Tracer = { Enabled = false, Origin = "Cursor", Target = "Bottom", Thickness = 1, Color = false, Fade = true },
+	Arrows = { Enabled = true, Style = "Chevron", Color = false, Size = 24, Radius = 220, MaxDistance = 500, Distance = false, Pulse = true, FadeWithDistance = true },
+	Lock = { Enabled = true, Color = false, Size = 1, Thickness = 2, Spin = 120, InnerRing = true },
 
-	-- Auto shows numbers from health drops: "Target" | "All" | false
-	Damage = { Enabled = true, Auto = "Target", Stack = false, HitMarker = true },
-	Beam = { Enabled = true },
-	Ghost = { Enabled = true },
-	-- OnDeath "Mine" needs a recent hit or the current target; "All" plays for every death
-	Elimination = { Enabled = true, OnDeath = "Mine", Dissolve = true, Banner = true, Feed = true, MaxCubes = 48 },
-	Trajectory = { Enabled = true },
+	-- Auto shows numbers from health drops without calling ESP:Hit
+	Damage = {
+		Enabled = true, Auto = "Target", Stack = false, Style = "Big", Font = "LuckiestGuy", TextSize = 38, HeadshotSize = 52, Stroke = 4, Tilt = -6,
+		Life = 1.2, Rise = 36, Offset = 60, Spread = 10, Burst = true,
+		BodyColor = grey(215), HeadshotColor = WHITE, ShieldColor = grey(150),
+	},
+	HitMarker = { Enabled = true, At = "Hit", Color = false, Length = 9, Gap = 6, Thickness = 2, Life = 0.4 },
+	Beam = { Enabled = true, Color = false, Thickness = 2, Glow = true, Life = 0.5 },
+	Ghost = { Enabled = true, Color = false, Material = "ForceField", Life = 0.8 },
+	-- OnDeath "Mine" needs a recent hit or the current target
+	Elimination = {
+		Enabled = true, OnDeath = "Mine", Dissolve = true, LightBeam = true, MaxCubes = 48, CubeColors = { WHITE, grey(150), grey(70) },
+		Banner = true, BannerStyle = "Big", BannerText = "ELIMINATED", BannerY = 0.72, BannerLife = 2.4, BannerColor = grey(190), BannerFont = "LuckiestGuy", Feed = true,
+	},
+	Trajectory = { Enabled = true, Color = grey(220), Thickness = 2, Dashed = true },
 
-	Log = { Enabled = true },
-	Radar = { Enabled = true, Range = 200, Size = 130 },
-	Watermark = { Enabled = true, Text = "esp" },
+	Log = { Enabled = true, Side = "Left", X = 16, Y = 206, Rows = 5, Life = 6, TextSize = 12 },
+	Feed = { Side = "Right", X = 16, Y = 88, Rows = 5, Life = 6, TextSize = 12 },
+	Radar = { Enabled = true, Shape = "Circle", Side = "Left", X = 16, Y = 60, Size = 130, Range = 200, DotSize = 6, Rotate = true, Sweep = true, Transparency = 0.25 },
+	-- Format tokens: {fps} {ping} {targets} {time}
+	Watermark = { Enabled = true, Format = "rev.hook esp  |  {fps} fps  |  {ping} ms", Side = "Right", X = 16, Y = 60 },
+	TargetPanel = { Enabled = true, X = 0.5, Y = 0.86, Width = 230 },
+	Crosshair = {
+		Enabled = false, Follow = "Cursor", Color = WHITE, TargetColor = grey(150), Length = 8, Gap = 5, Thickness = 2, Outline = true,
+		Dot = true, TShape = false, Rotation = 0, Spin = 0, PulseGap = false, HitKick = true,
+	},
 
 	FOV = {
-		Enabled = true,
-		Radius = 150,
-		Unit = "Pixels", -- "Pixels" | "Degrees"
-		Style = "Gradient", -- "Gradient" | "Comet" | "Segments" | "Solid"
-		Follow = "Cursor", -- "Cursor" | "Center"
-		Colors = { rgb(120, 90, 255), rgb(70, 200, 255), rgb(255, 90, 200) },
-		TargetColors = { rgb(255, 214, 64), rgb(255, 110, 60), rgb(255, 214, 64) },
-		Thickness = 2,
-		Spin = 70, -- degrees per second
-		Glow = true,
-		Fill = true,
-		Pulse = true,
-		Snapline = true,
-		AutoTarget = true,
-		RequireVisible = false,
-		DimOutside = false,
+		Enabled = true, Radius = 150, Unit = "Pixels", Style = "Gradient", Follow = "Cursor",
+		Colors = { WHITE, grey(110), grey(30) },
+		TargetColors = { WHITE, grey(210), WHITE },
+		Thickness = 2, Spin = 70, SegmentCount = 32, SegmentLength = 12,
+		Glow = true, GlowSize = 10, Fill = true, FillTransparency = 0.84, Pulse = true, Snapline = true,
+		AutoTarget = true, RequireVisible = false, OnlyWithTarget = false, DimOutside = false,
 	},
 
 	Sounds = {
-		Enabled = true,
-		Volume = 0.5,
-		Body = "Tick",
-		Headshot = "Bell",
-		ShieldHit = "Zap",
-		ShieldBreak = "Shatter",
-		Elimination = "Slam",
+		Enabled = true, Volume = 0.5, Pitch = 1, PitchVariation = 0,
+		Body = "Tick", Headshot = "Bell", ShieldHit = "Zap", ShieldBreak = "Shatter", Elimination = "Slam",
 	},
+	-- Preset "Custom" uses your own image ids. AllFaces fills any face left empty.
+	Sky = {
+		Enabled = false, Preset = "Nebula", Stars = 3000, SunAndMoon = false, Rotation = 0, Spin = 0,
+		AllFaces = "", Back = "", Down = "", Front = "", Left = "", Right = "", Up = "",
+	},
+	-- Built from Roblox's own lighting effects. Setting Preset overwrites the rest.
+	Shader = {
+		Enabled = false, Preset = "Noir", Brightness = 0, Contrast = 0.25, Saturation = -1, TintColor = WHITE, Exposure = 0,
+		Bloom = true, BloomIntensity = 0.5, BloomSize = 24, BloomThreshold = 1.2, SunRays = false, SunRaysIntensity = 0.1,
+		DepthOfField = false, FocusDistance = 60, FarBlur = 0.3, Atmosphere = false, Density = 0.3, Haze = 1, HazeColor = grey(200),
+		Vignette = true, VignetteStrength = 0.55, LockTime = false, Time = 14, FullBright = false, Shadows = true, HideGameEffects = false, KillPunch = true,
+	},
+	Performance = {
+		HalfRateDistance = 80, -- studs; past this, limbs are measured every second frame
+		AutoQuality = true, -- shortens skeleton range and effects while fps is under TargetFPS
+		TargetFPS = 60,
+	},
+	Menu = { Enabled = true, Key = "RightShift", Accent = grey(200) },
+
+	-- Each group can override any setting above that is drawn on a target
+	Groups = {
+		Enemy = { Enabled = true },
+		Friendly = {
+			Enabled = true,
+			Colors = { Hidden = { grey(75), grey(40) }, Visible = { grey(105), grey(65) } },
+			Chams = { Enabled = false },
+			Arrows = { Enabled = false },
+		},
+		NPC = { Enabled = true },
+		Priority = { Enabled = true, Colors = { Hidden = { grey(200), grey(130) }, Visible = { WHITE, WHITE } }, Box = { Thickness = 3 } },
+		Ignored = { Enabled = false },
+	},
+}
+
+-- Sections a group may override
+local TARGET_SECTIONS = {
+	"MaxDistance", "DetailDistance", "Padding", "Colors", "Box", "Chams", "Skeleton", "Health", "Shield", "Ammo",
+	"Name", "Info", "Text", "Flags", "LookLine", "Tracer", "Arrows",
+}
+
+local FONTS = {
+	"LuckiestGuy", "GothamBold", "GothamBlack", "Gotham", "BuilderSansBold", "Bangers", "FredokaOne", "TitanOne", "Oswald", "Michroma",
+	"Arcade", "Code", "RobotoMono", "Ubuntu", "SourceSansBold", "Arimo", "Jura", "SciFi", "PermanentMarker", "Kalam",
+}
+local SIDES, FOLLOW = { "Left", "Right", "Top", "Bottom" }, { "Cursor", "Center" }
+
+-- Allowed values. Set rejects anything else, and the menu offers these.
+local Options = {
+	Look = { "Mixed", "CS2", "Fortnite" },
+	Units = { "Meters", "Studs" },
+	["Colors.Mode"] = { "State", "Static", "Team", "Health", "Distance", "Rainbow" },
+	["Box.Style"] = { "Corner", "Full", "3D" },
+	["Box.Fit"] = { "Body", "Fixed" },
+	["Chams.Mode"] = { "Always", "Visible", "Hidden" },
+	["Health.Side"] = SIDES, ["Shield.Side"] = SIDES, ["Ammo.Side"] = SIDES,
+	["Health.NumberStyle"] = { "Value", "Percent" },
+	["Name.Side"] = { "Top", "Bottom" }, ["Info.Side"] = { "Top", "Bottom" },
+	["Name.Case"] = { "Normal", "Upper", "Lower" }, ["Info.Case"] = { "Normal", "Upper", "Lower" },
+	["Flags.Side"] = { "Right", "Left" },
+	["Tracer.Origin"] = { "Cursor", "Center", "Bottom", "Top" },
+	["Tracer.Target"] = { "Bottom", "Center", "Head" },
+	["Arrows.Style"] = { "Chevron", "Dot", "Bar" },
+	["Damage.Auto"] = { "Target", "All", "Off" },
+	["Damage.Style"] = { "Big", "Small" },
+	["HitMarker.At"] = { "Hit", "Cursor" },
+	["Ghost.Material"] = { "ForceField", "Neon", "Glass", "SmoothPlastic" },
+	["Elimination.OnDeath"] = { "Mine", "All" },
+	["Elimination.BannerStyle"] = { "Big", "Small" },
+	["Log.Side"] = { "Left", "Right" }, ["Feed.Side"] = { "Left", "Right" }, ["Radar.Side"] = { "Left", "Right" }, ["Watermark.Side"] = { "Left", "Right" },
+	["Radar.Shape"] = { "Circle", "Square" },
+	["Crosshair.Follow"] = FOLLOW, ["FOV.Follow"] = FOLLOW,
+	["Sky.Preset"] = { "Nebula", "Night", "Pink", "Morning", "Sunset", "Elegant", "Neptune", "Redshift", "Aesthetic", "Clouds", "Twilight", "Space", "Custom" },
+	["Shader.Preset"] = { "Noir", "Cinematic", "Neon", "Vibrant", "Dream", "Frost", "Retro", "Midnight", "Blood", "Speed" },
+	["FOV.Unit"] = { "Pixels", "Degrees" },
+	["FOV.Style"] = { "Gradient", "Comet", "Segments", "Solid" },
+	["Health.Font"] = FONTS, ["Name.Font"] = FONTS, ["Info.Font"] = FONTS, ["Flags.Font"] = FONTS, ["Damage.Font"] = FONTS, ["Elimination.BannerFont"] = FONTS,
 }
 
 -- Public Roblox audio by ProSoundEffects and Roblox, looked up 2026-12-28.
@@ -100,14 +200,42 @@ local SoundIds = {
 	Slam = 9118616114,
 }
 
-local FAT, CLEAN = Enum.Font.LuckiestGuy, Enum.Font.GothamBold
-local Looks = {
-	Mixed = { Font = FAT, NameSize = 18, InfoSize = 15, TextStroke = 2, BoxThickness = 2, TopBars = false, BigDamage = true },
-	CS2 = { Font = CLEAN, NameSize = 12, InfoSize = 11, TextStroke = 1, BoxThickness = 1, TopBars = false, BigDamage = false },
-	Fortnite = { Font = FAT, NameSize = 18, InfoSize = 15, TextStroke = 2, BoxThickness = 3, TopBars = true, BigDamage = true },
+local Looks = {}
+do
+	local function textLook(font, name, info, stroke)
+		return { Font = font, TextSize = name, Stroke = stroke }, { Font = font, TextSize = info, Stroke = stroke }
+	end
+	local name, info = textLook("LuckiestGuy", 18, 15, 2)
+	local big = { Style = "Big", Font = "LuckiestGuy", TextSize = 38, HeadshotSize = 52, Stroke = 4, Tilt = -6 }
+	local banner = { BannerStyle = "Big", BannerY = 0.72, BannerFont = "LuckiestGuy" }
+	Looks.Mixed = {
+		Name = name, Info = info, Damage = big, Elimination = banner, Box = { Thickness = 2 },
+		Health = { Side = "Left", Thickness = 5, Font = "LuckiestGuy", TextSize = 13, Stroke = 2 }, Shield = { Side = "Bottom", Thickness = 5 },
+	}
+	Looks.Fortnite = {
+		Name = name, Info = info, Damage = big, Elimination = banner, Box = { Thickness = 3 },
+		Health = { Side = "Top", Thickness = 9, Font = "LuckiestGuy", TextSize = 13, Stroke = 2 }, Shield = { Side = "Top", Thickness = 9 },
+	}
+	name, info = textLook("GothamBold", 12, 11, 1)
+	Looks.CS2 = {
+		Name = name, Info = info, Box = { Thickness = 1 },
+		Damage = { Style = "Small", Font = "GothamBold", TextSize = 15, HeadshotSize = 15, Stroke = 1, Tilt = 0 },
+		Elimination = { BannerStyle = "Small", BannerY = 0.78, BannerFont = "GothamBold" },
+		Health = { Side = "Left", Thickness = 5, Font = "GothamBold", TextSize = 9, Stroke = 1 }, Shield = { Side = "Bottom", Thickness = 5 },
+	}
+end
+
+-- { visible pair, hidden pair, FOV ring }
+local Themes = {
+	Mono = { { grey(225), grey(140) }, { grey(125), grey(60) }, { WHITE, grey(110), grey(30) } },
+	Vivid = { { rgb(70, 232, 170), rgb(70, 170, 255) }, { rgb(255, 104, 96), rgb(255, 70, 150) }, { rgb(120, 90, 255), rgb(70, 200, 255), rgb(255, 90, 200) } },
+	Sunset = { { rgb(255, 180, 80), rgb(255, 90, 120) }, { rgb(190, 80, 200), rgb(90, 60, 180) }, { rgb(255, 200, 90), rgb(255, 100, 110), rgb(160, 70, 200) } },
+	Ocean = { { rgb(90, 240, 230), rgb(40, 140, 255) }, { rgb(60, 100, 200), rgb(40, 50, 130) }, { rgb(30, 110, 255), rgb(90, 240, 230), rgb(40, 60, 190) } },
+	Toxic = { { rgb(190, 255, 60), rgb(40, 220, 110) }, { rgb(170, 70, 255), rgb(90, 30, 190) }, { rgb(190, 255, 60), rgb(40, 220, 110), rgb(170, 70, 255) } },
+	Candy = { { rgb(255, 150, 220), rgb(150, 190, 255) }, { rgb(255, 90, 140), rgb(200, 90, 255) }, { rgb(255, 150, 220), rgb(150, 220, 255), rgb(200, 150, 255) } },
+	Blood = { { rgb(255, 70, 70), rgb(150, 0, 30) }, { rgb(120, 30, 40), rgb(60, 10, 20) }, { rgb(255, 60, 60), rgb(110, 0, 20), rgb(255, 120, 90) } },
 }
 
-local KindColors = { Body = WHITE, Headshot = rgb(255, 216, 61), Shield = rgb(92, 200, 255) }
 local KindWords = { Body = "body", Headshot = "head", Shield = "shield" }
 
 ---------------------------------------------------------------- pure functions
@@ -174,13 +302,17 @@ function Pure.clipNear(ax, ay, ad, bx, by, bd, near)
 	return ax, ay, ad, bx, by, bd
 end
 
-function Pure.healthColor(fraction)
-	if fraction > 0.5 then
-		local t = (fraction - 0.5) * 2
-		return 255 + (79 - 255) * t, 201 + (227 - 201) * t, 77 + (140 - 77) * t
-	end
-	local t = fraction * 2
-	return 255, 85 + (201 - 85) * t, 72 + (77 - 72) * t
+-- Fills {tokens}; missing ones vanish along with the gap they leave
+function Pure.format(template, values)
+	local text = string.gsub(template, "{(%w+)}", function(token)
+		return values[token] ~= nil and tostring(values[token]) or ""
+	end)
+	text = string.gsub(text, "%s%s%s+", "  ")
+	return (string.gsub(string.gsub(text, "^%s+", ""), "%s+$", ""))
+end
+
+function Pure.hex(color)
+	return string.format("#%02x%02x%02x", floor(color.R * 255 + 0.5), floor(color.G * 255 + 0.5), floor(color.B * 255 + 0.5))
 end
 
 -- Player and tool names go into rich text labels
@@ -207,15 +339,14 @@ end
 
 ------------------------------------------------------------- instance helpers
 
-local ESP = { Config = Config, Pure = Pure, Version = "1.0.0" }
+local ESP = { Config = Config, Pure = Pure, Version = "3.0.0" }
 
 local started = false
 local clock = 0
-local look = Looks.Mixed
 local gui, shakeRoot, worldFolder, highlightFolder, soundFolder
 local layers = {}
 local connections = {}
-local View = { px = 0, py = 0, pz = 0, width = 1, height = 1, focal = 1, midX = 0, midY = 0 }
+local View = { px = 0, py = 0, pz = 0, width = 1, height = 1, focal = 1, midX = 0, midY = 0, quality = 1 }
 
 local function new(class, props, parent)
 	local object = Instance.new(class)
@@ -270,8 +401,16 @@ local function moveLine(line, x1, y1, x2, y2)
 		local dx, dy = x2 - x1, y2 - y1
 		local frame = line.Frame
 		frame.Position = UDim2.fromOffset((x1 + x2) / 2, (y1 + y2) / 2)
-		frame.Size = UDim2.fromOffset(sqrt(dx * dx + dy * dy) + 1, line.Thickness)
-		frame.Rotation = deg(atan2(dy, dx))
+		-- a line that only slides keeps its size and angle; short ones hide small errors
+		local length, angle = round(sqrt(dx * dx + dy * dy)) + 1, deg(atan2(dy, dx))
+		if line.Length ~= length then
+			line.Length = length
+			frame.Size = UDim2.fromOffset(length, line.Thickness)
+		end
+		if not line.Angle or abs(line.Angle - angle) > min(1, 30 / length) then
+			line.Angle = angle
+			frame.Rotation = angle
+		end
 	end
 	if not line.Shown then
 		line.Shown = true
@@ -302,21 +441,66 @@ local function moveLineWorld(line, a, b)
 	moveLineLocal(line, ax, ay, ad, bx, by, bd)
 end
 
-local function newText(parent, size, props)
+-- style: { Font, TextSize, Stroke, Color }
+local function newText(parent, style, props)
 	local object = new("TextLabel", {
 		BackgroundTransparency = 1,
-		Font = look.Font,
-		TextSize = size,
-		TextColor3 = WHITE,
+		Font = Enum.Font[style.Font],
+		TextSize = style.TextSize,
+		TextColor3 = style.Color or WHITE,
 		Text = "",
 		AutomaticSize = Enum.AutomaticSize.XY,
 	}, nil)
 	for key, value in pairs(props) do
 		object[key] = value
 	end
-	local stroke = new("UIStroke", { Color = INK, Thickness = look.TextStroke }, object)
+	local stroke = new("UIStroke", { Color = INK, Thickness = style.Stroke, Enabled = style.Stroke > 0 }, object)
 	object.Parent = parent
 	return object, stroke
+end
+
+-------------------------------------------------------------- group settings
+
+local function merge(into, from)
+	for key, value in pairs(from) do
+		-- colour lists are replaced whole; option groups are merged
+		if typeof(value) == "table" and typeof(into[key]) == "table" and #value == 0 then
+			merge(into[key], value)
+		else
+			into[key] = value
+		end
+	end
+	return into
+end
+
+local function copy(value)
+	if typeof(value) ~= "table" then
+		return value
+	end
+	local result = {}
+	for key, item in pairs(value) do
+		result[key] = copy(item)
+	end
+	return result
+end
+
+-- Groups are flattened once when settings change, so drawing reads plain tables
+local resolved = {}
+
+local function settingsFor(group, overrides)
+	if not overrides and resolved[group] then
+		return resolved[group]
+	end
+	local result = {}
+	for _, section in ipairs(TARGET_SECTIONS) do
+		result[section] = copy(Config[section])
+	end
+	merge(result, copy(Config.Groups[group] or {}))
+	merge(result, copy(overrides or {}))
+	if not overrides then
+		resolved[group] = result
+	end
+	return result
 end
 
 local function newCircle(parent, thickness, transparency)
@@ -377,7 +561,9 @@ function ESP:PlaySound(name)
 	-- a shotgun landing 8 pellets should not play 8 stacked copies
 	if sound and clock - (lastPlayed[name] or -1) > 0.04 then
 		lastPlayed[name] = clock
-		sound.Volume = Config.Sounds.Volume
+		local settings = Config.Sounds
+		sound.Volume = settings.Volume
+		sound.PlaybackSpeed = settings.Pitch * (1 + (math.random() * 2 - 1) * settings.PitchVariation)
 		SoundService:PlayLocalSound(sound)
 	end
 end
@@ -489,8 +675,16 @@ end
 ----------------------------------------------------------------------- toasts
 
 -- Stacked, self-expiring text rows: hit log (left) and kill feed (right)
-local function newToasts(parent, props, rowHeight, limit, life)
-	local root = new("Frame", props, parent)
+local function newToasts(parent, settings)
+	local right = settings.Side == "Right" and 1 or 0
+	local limit, life, textSize = settings.Rows, settings.Life, settings.TextSize
+	local rowHeight = textSize + 11
+	local root = new("Frame", {
+		AnchorPoint = Vector2.new(right, 0),
+		BackgroundTransparency = 1,
+		Position = UDim2.new(right, right == 1 and -settings.X or settings.X, 0, settings.Y),
+		Size = UDim2.fromOffset(300, 120),
+	}, parent)
 	local rows, free = {}, {}
 	local api = { Root = root }
 
@@ -505,8 +699,8 @@ local function newToasts(parent, props, rowHeight, limit, life)
 				BackgroundTransparency = 0.3,
 				AutomaticSize = Enum.AutomaticSize.X,
 				Size = UDim2.fromOffset(0, rowHeight - 3),
-				Font = CLEAN,
-				TextSize = 12,
+				Font = Enum.Font.GothamBold,
+				TextSize = textSize,
 				TextColor3 = WHITE,
 				RichText = true,
 			}, root)
@@ -534,12 +728,12 @@ local function newToasts(parent, props, rowHeight, limit, life)
 		end
 		for index, row in ipairs(rows) do
 			local shown = floor(min(clamp01(row.Age * 6), clamp01((life - row.Age) * 3)) * 20) / 20
-			local slide = props.AnchorPoint.X == 1 and 24 or -24
+			local slide = right == 1 and 24 or -24
 			local key = shown * 100 + index
 			if row.State.Key ~= key then
 				row.State.Key = key
-				row.Label.AnchorPoint = Vector2.new(props.AnchorPoint.X, 0)
-				row.Label.Position = UDim2.new(props.AnchorPoint.X, slide * (1 - shown), 0, (index - 1) * rowHeight)
+				row.Label.AnchorPoint = Vector2.new(right, 0)
+				row.Label.Position = UDim2.new(right, slide * (1 - shown), 0, (index - 1) * rowHeight)
 				row.Label.TextTransparency = 1 - shown
 				row.Label.BackgroundTransparency = 1 - 0.7 * shown
 				row.Stroke.Transparency = 1 - 0.6 * shown
@@ -552,7 +746,7 @@ end
 
 --------------------------------------------------------------- per-target view
 
-local viewVersion, viewPool, viewCount = 0, {}, 0
+local viewPool, viewCount = {}, 0
 
 -- Remembers an object's normal transparency so the whole view can fade at once
 local function fades(view, object, key, base)
@@ -560,7 +754,7 @@ local function fades(view, object, key, base)
 	object[key] = base
 end
 
-local function newBar(view, vertical, props, color)
+local function newBar(view, vertical, props, color, segments)
 	local back = new("Frame", props, view.Root)
 	back.BackgroundColor3 = INK
 	fades(view, back, "BackgroundTransparency", 0.2)
@@ -580,6 +774,16 @@ local function newBar(view, vertical, props, color)
 		Rotation = vertical and 0 or 90,
 		Color = ColorSequence.new(WHITE, rgb(190, 190, 190)),
 	}, fill)
+	for index = 1, segments - 1 do
+		local at = index / segments
+		local notch = new("Frame", {
+			BackgroundColor3 = INK,
+			Position = vertical and UDim2.fromScale(0, at) or UDim2.fromScale(at, 0),
+			Size = vertical and UDim2.new(1, 0, 0, 1) or UDim2.new(0, 1, 1, 0),
+			ZIndex = 2,
+		}, inner)
+		fades(view, notch, "BackgroundTransparency", 0)
+	end
 	return { Back = back, Trail = trail, Fill = fill, Vertical = vertical, Shown = true }
 end
 
@@ -602,15 +806,26 @@ local function showBar(bar, shown)
 	end
 end
 
-local function buildBox(view)
-	local thick = look.BoxThickness
-	if Config.Box.Style == "Full" then
-		local dark = new("UIStroke", { Color = INK, Thickness = thick + 1 }, holder(view.Root, "Outline"))
-		fades(view, dark, "Transparency", 0.3)
-		local stroke = new("UIStroke", { Color = WHITE, Thickness = thick }, holder(view.Root, "Edge"))
+local createView
+do
+local function buildBox(view, box)
+	local thick = box.Thickness
+	if box.Style == "Full" then
+		local function frame(name)
+			local edge = holder(view.Root, name)
+			if box.Rounding > 0 then
+				new("UICorner", { CornerRadius = UDim.new(0, box.Rounding) }, edge)
+			end
+			return edge
+		end
+		if box.Outline then
+			local dark = new("UIStroke", { Color = box.OutlineColor, Thickness = thick + 1 }, frame("Outline"))
+			fades(view, dark, "Transparency", 0.3)
+		end
+		local stroke = new("UIStroke", { Color = WHITE, Thickness = thick }, frame("Edge"))
 		fades(view, stroke, "Transparency", 0)
 		view.EdgeGradient = new("UIGradient", { Rotation = 60 }, stroke)
-	elseif Config.Box.Style == "3D" then
+	elseif box.Style == "3D" then
 		view.Edges = {}
 		for index = 1, 12 do
 			view.Edges[index] = newLine(view.Lines, thick)
@@ -618,7 +833,7 @@ local function buildBox(view)
 		end
 	else
 		view.Corners = {}
-		for pass = 1, 2 do -- dark outline first, then colour
+		for pass = box.Outline and 1 or 2, 2 do -- dark outline first, then colour
 			local grow = pass == 1 and 1 or 0
 			for corner = 0, 3 do
 				local x, y = corner % 2, floor(corner / 2)
@@ -627,8 +842,8 @@ local function buildBox(view)
 					local frame = new("Frame", {
 						AnchorPoint = Vector2.new(x, y),
 						Position = UDim2.new(x, x == 0 and -grow or grow, y, y == 0 and -grow or grow),
-						Size = wide and UDim2.new(0.22, grow * 2, 0, thick + grow * 2) or UDim2.new(0, thick + grow * 2, 0.22, grow * 2),
-						BackgroundColor3 = INK,
+						Size = wide and UDim2.new(box.CornerLength, grow * 2, 0, thick + grow * 2) or UDim2.new(0, thick + grow * 2, box.CornerLength, grow * 2),
+						BackgroundColor3 = box.OutlineColor,
 						ZIndex = pass,
 					}, view.Root)
 					fades(view, frame, "BackgroundTransparency", pass == 1 and 0.3 or 0)
@@ -641,109 +856,125 @@ local function buildBox(view)
 	end
 end
 
-local function createView()
-	local view = { Fades = {}, Version = viewVersion, ScanState = {}, DotState = {}, Pills = {} }
+function createView(S)
+	local view = { Fades = {}, S = S, ScanState = {}, DotState = {}, Pills = {}, Labels = {} }
 	view.Root = new("Frame", { BackgroundTransparency = 1, Visible = false }, layers.Boxes)
 	view.Lines = holder(layers.Lines, "Lines")
 	view.Lines.Visible = false
 
-	if Config.Box.Enabled then
-		if Config.Box.Fill then
+	local box = S.Box
+	if box.Enabled then
+		if box.Fill then
 			local fill = holder(view.Root, "Fill")
 			fades(view, fill, "BackgroundTransparency", 0)
 			fill.BackgroundColor3 = WHITE
-			view.FillGradient = new("UIGradient", { Rotation = 90, Transparency = NumberSequence.new(0.8, 0.96) }, fill)
+			view.FillGradient = new("UIGradient", { Rotation = box.GradientRotation, Transparency = NumberSequence.new(box.FillTop, box.FillBottom) }, fill)
+			if box.Rounding > 0 and box.Style == "Full" then
+				new("UICorner", { CornerRadius = UDim.new(0, box.Rounding) }, fill)
+			end
 		end
-		if Config.Box.Scan then
+		if box.Scan then
 			view.Scan = new("Frame", { Size = UDim2.fromScale(1, 0.12), Visible = false, BackgroundColor3 = WHITE }, view.Root)
 			new("UIGradient", { Rotation = 90, Transparency = NumberSequence.new(1, 0.35) }, view.Scan)
 		end
-		buildBox(view)
+		buildBox(view, box)
 	end
 
-	local top, bottom = -4, 5
-	if Config.Health.Enabled then
-		if look.TopBars then
-			view.Health = newBar(view, false, { Position = UDim2.new(0, 0, 0, -13), Size = UDim2.new(1, 0, 0, 9) }, WHITE)
-			top = -15
-		else
-			view.Health = newBar(view, true, { Position = UDim2.new(0, -9, 0, 0), Size = UDim2.new(0, 5, 1, 0) }, WHITE)
-		end
-		if Config.Health.Number then
-			local text, stroke = newText(view.Root, look.InfoSize - 2, look.TopBars
-				and { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(1, 5, 0, -9) }
-				or { AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(0, -12, 0, 0) })
-			fades(view, text, "TextTransparency", 0)
-			fades(view, stroke, "Transparency", 0)
-			view.HealthText = text
-		end
+	-- everything around the box stacks outward from its side, in this order
+	local used = { Left = 4, Right = 4, Top = 4, Bottom = 5 }
+	local function bar(settings, color)
+		local side, thick = settings.Side, settings.Thickness + 2
+		local at = used[side]
+		used[side] = at + thick + 2
+		local vertical = side == "Left" or side == "Right"
+		local position = side == "Left" and UDim2.new(0, -at - thick, 0, 0)
+			or side == "Right" and UDim2.new(1, at, 0, 0)
+			or side == "Top" and UDim2.new(0, 0, 0, -at - thick)
+			or UDim2.new(0, 0, 1, at)
+		local size = vertical and UDim2.new(0, thick, 1, 0) or UDim2.new(1, 0, 0, thick)
+		return newBar(view, vertical, { Position = position, Size = size }, color, settings.Segments), at + thick / 2
 	end
-	if Config.Shield.Enabled then
-		local place = look.TopBars and UDim2.new(0, 0, 0, top - 9) or UDim2.new(0, 0, 1, bottom)
-		view.Shield = newBar(view, false, { Position = place, Size = UDim2.new(1, 0, 0, look.TopBars and 9 or 5) }, rgb(75, 184, 255))
-		if look.TopBars then
-			top = top - 11
-		else
-			bottom = bottom + 7
-		end
+	local healthMiddle
+	if S.Health.Enabled then
+		view.Health, healthMiddle = bar(S.Health, WHITE)
 	end
-	if Config.Ammo.Enabled then
-		view.Ammo = newBar(view, false, { Position = UDim2.new(0, 0, 1, bottom), Size = UDim2.new(1, 0, 0, 4) }, rgb(255, 201, 77))
-		bottom = bottom + 6
+	if S.Shield.Enabled then
+		view.Shield = bar(S.Shield, S.Shield.Color)
 	end
-	if Config.Name.Enabled then
-		local text, stroke = newText(view.Root, look.NameSize, { AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 0, top) })
-		fades(view, text, "TextTransparency", 0)
+	if S.Ammo.Enabled then
+		view.Ammo = bar(S.Ammo, S.Ammo.Color)
+	end
+
+	local function text(name, style, props)
+		local label, stroke = newText(view.Root, style, props)
+		fades(view, label, "TextTransparency", 0)
 		fades(view, stroke, "Transparency", 0)
-		view.Name = text
+		view[name] = label
+		view.Labels[name] = { Label = label, Size = style.TextSize }
 	end
-	if Config.Info.Enabled then
-		local text, stroke = newText(view.Root, look.InfoSize, { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 1, bottom), RichText = true })
-		fades(view, text, "TextTransparency", 0)
-		fades(view, stroke, "Transparency", 0)
-		view.Info = text
+	if view.Health and S.Health.Number then
+		local side = S.Health.Side
+		if side == "Left" or side == "Right" then
+			-- slides along the bar with the health level
+			view.NumberX = side == "Left" and UDim.new(0, -used.Left - 1) or UDim.new(1, used.Right + 1)
+			text("HealthText", S.Health, { AnchorPoint = Vector2.new(side == "Left" and 1 or 0, 0.5) })
+		else
+			local y = side == "Top" and UDim.new(0, -healthMiddle) or UDim.new(1, healthMiddle)
+			text("HealthText", S.Health, { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(1, 5, y.Scale, y.Offset) })
+		end
 	end
-	if Config.Flags.Enabled then
+	for _, name in ipairs({ "Name", "Info" }) do
+		local style = S[name]
+		if style.Enabled then
+			local top = style.Side == "Top"
+			text(name, style, {
+				AnchorPoint = Vector2.new(0.5, top and 1 or 0),
+				Position = top and UDim2.new(0.5, 0, 0, -used.Top) or UDim2.new(0.5, 0, 1, used.Bottom),
+				RichText = true,
+			})
+			used[style.Side] = used[style.Side] + style.TextSize
+		end
+	end
+	if S.Flags.Enabled then
+		local right = S.Flags.Side == "Right"
 		view.Flags = new("Frame", {
 			BackgroundTransparency = 1,
-			Position = UDim2.new(1, look.TopBars and 34 or 7, 0, 0),
+			Position = right and UDim2.new(1, used.Right + 3, 0, 0) or UDim2.new(0, -used.Left - 3, 0, 0),
 			Size = UDim2.fromOffset(0, 0),
 		}, view.Root)
-		new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, view.Flags)
+		new("UIListLayout", {
+			Padding = UDim.new(0, 2),
+			SortOrder = Enum.SortOrder.LayoutOrder,
+			HorizontalAlignment = right and Enum.HorizontalAlignment.Left or Enum.HorizontalAlignment.Right,
+		}, view.Flags)
 	end
 
-	if Config.Skeleton.Enabled then
+	if S.Skeleton.Enabled then
 		view.Bones = {}
-		if Config.Skeleton.HeadDot then
-			view.HeadDot = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(5, 5), Visible = false }, view.Lines)
+		if S.Skeleton.HeadDot then
+			local size = S.Skeleton.HeadDotSize
+			view.HeadDot = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(size, size), Visible = false }, view.Lines)
 			new("UICorner", { CornerRadius = UDim.new(1, 0) }, view.HeadDot)
 			fades(view, view.HeadDot, "BackgroundTransparency", 0)
 		end
 	end
-	if Config.LookLine.Enabled then
-		view.LookLine = newLine(view.Lines, 1)
+	if S.LookLine.Enabled then
+		view.LookLine = newLine(view.Lines, S.LookLine.Thickness)
 		fades(view, view.LookLine.Frame, "BackgroundTransparency", 0.1)
 	end
-	if Config.Tracer.Enabled then
-		view.Tracer = newLine(view.Lines, 1)
+	if S.Tracer.Enabled then
+		view.Tracer = newLine(view.Lines, S.Tracer.Thickness)
 		fades(view, view.Tracer.Frame, "BackgroundTransparency", 0.2)
-		view.TracerGradient = new("UIGradient", { Transparency = NumberSequence.new(0.9, 0) }, view.Tracer.Frame)
+		view.TracerGradient = new("UIGradient", { Transparency = NumberSequence.new(S.Tracer.Fade and 0.9 or 0, 0) }, view.Tracer.Frame)
 	end
 	return view
 end
+end
 
-local function acquireView()
-	while #viewPool > 0 do
-		local view = table.remove(viewPool)
-		if view.Version == viewVersion then
-			viewCount = viewCount + 1
-			return view
-		end
-		view.Root:Destroy()
-		view.Lines:Destroy()
-	end
+local function acquireView(S)
 	viewCount = viewCount + 1
-	return createView()
+	local pool = viewPool[S]
+	return pool and table.remove(pool) or createView(S)
 end
 
 local function showView(view, shown)
@@ -760,7 +991,8 @@ local function releaseView(entity)
 		entity.View = nil
 		viewCount = viewCount - 1
 		showView(view, false)
-		table.insert(viewPool, view)
+		viewPool[view.S] = viewPool[view.S] or {}
+		table.insert(viewPool[view.S], view)
 	end
 end
 
@@ -779,7 +1011,9 @@ local function setColors(view, first, second)
 		return
 	end
 	view.First, view.Second = first, second
-	local sequence = ColorSequence.new(first, second)
+	local S = view.S
+	local a, b = S.Box.Color or first, S.Box.Color or second
+	local sequence = ColorSequence.new(a, b)
 	if view.FillGradient then
 		view.FillGradient.Color = sequence
 	end
@@ -787,23 +1021,27 @@ local function setColors(view, first, second)
 		view.EdgeGradient.Color = sequence
 	end
 	if view.TracerGradient then
-		view.TracerGradient.Color = sequence
+		view.TracerGradient.Color = ColorSequence.new(S.Tracer.Color or first, S.Tracer.Color or second)
 	end
-	if view.Corners then
-		for _, corner in ipairs(view.Corners) do
-			corner[1].BackgroundColor3 = first:Lerp(second, corner[2])
-		end
+	for _, corner in ipairs(view.Corners or {}) do
+		corner[1].BackgroundColor3 = a:Lerp(b, corner[2])
 	end
-	if view.Edges then
-		for index, line in ipairs(view.Edges) do
-			line.Frame.BackgroundColor3 = first:Lerp(second, (index - 1) / 11)
+	for index, line in ipairs(view.Edges or {}) do
+		line.Frame.BackgroundColor3 = a:Lerp(b, (index - 1) / 11)
+	end
+	for _, line in ipairs(view.Bones or {}) do
+		line.Frame.BackgroundColor3 = S.Skeleton.Color or first
+	end
+	for _, name in ipairs({ "Name", "Info" }) do
+		if view[name] and not S[name].Color then
+			view[name].TextColor3 = first
 		end
 	end
 	if view.HeadDot then
 		view.HeadDot.BackgroundColor3 = first
 	end
 	if view.LookLine then
-		view.LookLine.Frame.BackgroundColor3 = first
+		view.LookLine.Frame.BackgroundColor3 = S.LookLine.Color or first
 	end
 end
 
@@ -812,7 +1050,25 @@ end
 local entities, entityList = {}, {}
 local target, manualTarget = nil, nil
 local providers, flags = {}, {}
+local playerOptions, filter = {}, nil
 
+local function assignGroup(entity)
+	local player = entity.Player
+	local friendly = player ~= nil and player.Team ~= nil and player.Team == LocalPlayer.Team
+	local chosen = entity.Options.Group
+	local group = chosen or friendly and "Friendly" or player and "Enemy" or "NPC"
+	if entity.Group ~= group or not entity.S then
+		entity.Group = group
+		entity.S = settingsFor(group, entity.Options.Overrides)
+		entity.VisibleStep = nil
+	end
+	entity.Hidden = entity.S.Enabled == false or friendly and Config.TeamCheck and not chosen or filter ~= nil and not filter(entity)
+end
+
+local scratchBasis = {}
+
+local scanModel
+do
 local R6_PARTS = { "Head", "Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg" }
 local R15_PARTS = {
 	"Head", "UpperTorso", "LowerTorso",
@@ -835,10 +1091,8 @@ local R15_BONES = {
 	{ "LowerTorso", -0.2, "RightUpperLeg", 0.4 }, { "RightUpperLeg", 0.4, "RightLowerLeg", 0.4 }, { "RightLowerLeg", 0.4, "RightFoot", 0 },
 }
 
-local scratchBasis = {}
-
 -- Caches everything that only changes when the model's children change
-local function scanModel(entity)
+function scanModel(entity)
 	entity.Dirty = false
 	local model = entity.Model
 	local parts, indexOf = {}, {}
@@ -900,7 +1154,10 @@ local function scanModel(entity)
 		y1, y2 = min(y1, cy - ey), max(y2, cy + ey)
 		z1, z2 = min(z1, cz - ez), max(z2, cz + ez)
 	end
+	entity.Radius = sqrt(max(x2, -x1) ^ 2 + max(y2, -y1) ^ 2 + max(z2, -z1) ^ 2) + 2 -- room for animation
+	entity.OffDepth = nil
 	entity.Bounds = { (x1 + x2) / 2, (y1 + y2) / 2, (z1 + z2) / 2, (x2 - x1) / 2, (y2 - y1) / 2, (z2 - z1) / 2 }
+end
 end
 
 local eliminate, registerHit
@@ -943,6 +1200,9 @@ local function removeEntity(model)
 	releaseView(entity)
 	if entity.Arrow then
 		entity.Arrow.Root:Destroy()
+		if entity.Arrow.Label then
+			entity.Arrow.Label:Destroy()
+		end
 	end
 	if entity.Dot then
 		entity.Dot:Destroy()
@@ -976,6 +1236,7 @@ local function addEntity(model, options, player)
 		NextRay = 0,
 		Text = {},
 	}
+	assignGroup(entity)
 	entity.Name = entity.Options.Name or player and player.DisplayName or model.Name
 	entities[model] = entity
 	table.insert(entityList, entity)
@@ -1032,23 +1293,25 @@ local function trackPlayer(player)
 	if player == LocalPlayer then
 		return
 	end
+	-- shared by every respawn, so a group or override sticks to the player
+	playerOptions[player] = playerOptions[player] or {}
 	playerConnections[player] = player.CharacterAdded:Connect(function(character)
 		-- the event can fire before the character is parented to the world
 		task.defer(function()
 			if started and character:IsDescendantOf(Workspace) then
-				addEntity(character, nil, player)
+				addEntity(character, playerOptions[player], player)
 			end
 		end)
 	end)
 	if player.Character and player.Character:IsDescendantOf(Workspace) then
-		addEntity(player.Character, nil, player)
+		addEntity(player.Character, playerOptions[player], player)
 	end
 end
 
 local function untrackPlayer(player)
 	if playerConnections[player] then
 		playerConnections[player]:Disconnect()
-		playerConnections[player] = nil
+		playerConnections[player], playerOptions[player] = nil, nil
 	end
 	if player.Character then
 		removeEntity(player.Character)
@@ -1067,6 +1330,8 @@ end
 local shake = 0
 local log, feed, banner
 
+local shatterShield, hiddenParts, buildBanner
+do
 local function projectWorld(position)
 	local x, y, depth = toLocal(View, position.X, position.Y, position.Z)
 	if depth < NEAR then
@@ -1075,39 +1340,44 @@ local function projectWorld(position)
 	return toScreen(x, y, depth)
 end
 
+local ICE = grey(215)
+do
+local function kindColor(kind)
+	return Config.Damage[kind .. "Color"]
+end
+
 local function spawnNumber(entity, amount, kind, position)
-	local style = look
-	local key = "Number" .. Config.Look
-	local number = take(key, function()
-		local label, stroke = newText(layers.Effects, 30, { AnchorPoint = Vector2.new(0.5, 0.5), Visible = false })
-		stroke.Thickness = style.BigDamage and 4 or 1
+	local settings = Config.Damage
+	local number = take("Number", function()
+		local label, stroke = newText(layers.Effects, settings, { AnchorPoint = Vector2.new(0.5, 0.5), Visible = false })
 		return { Label = label, Stroke = stroke, Scale = new("UIScale", {}, label) }
 	end)
-	local label, big = number.Label, style.BigDamage
-	local head = kind == "Headshot"
-	local drift = math.random(-10, 10)
+	local label, big = number.Label, settings.Style == "Big"
+	local head, color = kind == "Headshot", kindColor(kind)
+	local drift = settings.Offset + (math.random() * 2 - 1) * settings.Spread
+	local life, rise = settings.Life, settings.Rise
 	label.Text = big and tostring(round(amount)) or "-" .. round(amount)
-	label.TextColor3 = KindColors[kind]
-	label.TextSize = big and (head and 52 or 38) or 15
-	label.Rotation = big and -6 or 0
+	label.TextColor3 = color
+	label.TextSize = head and settings.HeadshotSize or settings.TextSize
+	label.Rotation = settings.Tilt
 
 	local burst
-	if big and head then
+	if settings.Burst and big and head then
 		burst = take("Burst", function()
 			return newRays(layers.Effects, 14, 34, 14, 3, 0)
 		end)
-		paintRays(burst, KindColors.Headshot, 0)
+		paintRays(burst, color, 0)
 	end
 
 	local effect
-	effect = addEffect(1.2, function(age)
+	effect = addEffect(life, function(age)
 		local x, y = projectWorld(position)
 		local shown = x ~= nil
 		label.Visible = shown
 		if shown then
-			label.Position = UDim2.fromOffset(x + 60 + drift + 14 * age, y - 36 * (1 - exp(-age * 3)))
+			label.Position = UDim2.fromOffset(x + drift + 14 * age, y - rise * (1 - exp(-age * 3)))
 			number.Scale.Scale = big and Pure.pop(age) or 1
-			local fade = 1 - clamp01((1.2 - age) * 3)
+			local fade = 1 - clamp01((life - age) * 3)
 			label.TextTransparency, number.Stroke.Transparency = fade, fade
 		end
 		if burst then
@@ -1120,7 +1390,7 @@ local function spawnNumber(entity, amount, kind, position)
 		end
 	end, function()
 		label.Visible = false
-		give(key, number)
+		give("Number", number)
 		if burst then
 			burst.Root.Visible = false
 			give("Burst", burst)
@@ -1133,17 +1403,24 @@ local function spawnNumber(entity, amount, kind, position)
 end
 
 local function spawnHitMarker(kind, position)
+	local settings = Config.HitMarker
 	local marker = take("Marker", function()
-		return newRays(layers.Effects, 4, 6, 9, 2, 45)
+		return newRays(layers.Effects, 4, settings.Gap, settings.Length, settings.Thickness, 45)
 	end)
-	paintRays(marker, KindColors[kind], 0)
-	addEffect(0.4, function(age)
-		local x, y = projectWorld(position)
+	local atCursor, life = settings.At == "Cursor", settings.Life
+	paintRays(marker, settings.Color or kindColor(kind), 0)
+	addEffect(life, function(age)
+		local x, y
+		if atCursor then
+			x, y = View.cursorX, View.cursorY
+		else
+			x, y = projectWorld(position)
+		end
 		marker.Root.Visible = x ~= nil
 		if x then
 			marker.Root.Position = UDim2.fromOffset(x, y)
 			marker.Scale.Scale = 1 + 0.8 * exp(-age * 14)
-			paintRays(marker, nil, age / 0.4)
+			paintRays(marker, nil, age / life)
 		end
 	end, function()
 		marker.Root.Visible = false
@@ -1152,19 +1429,22 @@ local function spawnHitMarker(kind, position)
 end
 
 function ESP:Beam(from, to, color)
-	if not (started and Config.Beam.Enabled) then
+	local settings = Config.Beam
+	if not (started and settings.Enabled) then
 		return
 	end
 	local pair = take("BeamLines", function()
-		return { newLine(layers.Effects, 6), newLine(layers.Effects, 2) }
+		return { newLine(layers.Effects, settings.Thickness * 3), newLine(layers.Effects, settings.Thickness) }
 	end)
-	local glow, core = pair[1], pair[2]
-	glow.Frame.BackgroundColor3 = color or WHITE
-	addEffect(0.5, function(age)
-		moveLineWorld(glow, from, to)
+	local glow, core, life, glowing = pair[1], pair[2], settings.Life, settings.Glow
+	glow.Frame.BackgroundColor3 = settings.Color or color or WHITE
+	addEffect(life, function(age)
+		if glowing then
+			moveLineWorld(glow, from, to)
+			glow.Frame.BackgroundTransparency = 0.5 + 0.5 * age / life
+		end
 		moveLineWorld(core, from, to)
-		glow.Frame.BackgroundTransparency = 0.5 + age
-		core.Frame.BackgroundTransparency = age * 2
+		core.Frame.BackgroundTransparency = age / life
 	end, function()
 		hideLine(glow)
 		hideLine(core)
@@ -1173,15 +1453,17 @@ function ESP:Beam(from, to, color)
 end
 
 local function spawnGhost(entity, color)
-	local parts = {}
+	local parts, life = {}, Config.Ghost.Life
+	local material = Enum.Material[Config.Ghost.Material]
+	color = Config.Ghost.Color or color
 	for index, part in ipairs(entity.Parts or {}) do
-		local ghost = takePart("Block", part.Size, color, Enum.Material.ForceField, 0.2)
+		local ghost = takePart("Block", part.Size, color, material, 0.2)
 		ghost.CFrame = part.CFrame
 		parts[index] = ghost
 	end
 	local shownStep = 0
-	addEffect(0.8, function(age)
-		local step = floor(age / 0.8 * 10)
+	addEffect(life, function(age)
+		local step = floor(age / life * 10)
 		if step ~= shownStep then
 			shownStep = step
 			for _, part in ipairs(parts) do
@@ -1195,9 +1477,8 @@ local function spawnGhost(entity, color)
 	end)
 end
 
-local ICE = rgb(143, 220, 255)
 
-local function shatterShield(entity)
+function shatterShield(entity)
 	local rootPart = entity.RootPart
 	if not rootPart then
 		return
@@ -1226,7 +1507,7 @@ function registerHit(entity, hit)
 	if not position then
 		return
 	end
-	local color = KindColors[kind]
+	local color = kindColor(kind)
 
 	if not hit.Auto then
 		entity.LastHit = clock
@@ -1248,9 +1529,8 @@ function registerHit(entity, hit)
 	end
 
 	entity.Flash = 1
-	if Config.Shake then
-		shake = max(shake, kind == "Headshot" and 5 or 3)
-	end
+	shake = max(shake, (kind == "Headshot" and 5 or 3) * Config.Shake)
+	View.hitKick = 1
 	if Config.Damage.Enabled and amount > 0 then
 		local current = entity.Number
 		if Config.Damage.Stack and current and current.Effect.Age < current.Effect.Life and current.Kind == kind then
@@ -1261,7 +1541,7 @@ function registerHit(entity, hit)
 			spawnNumber(entity, amount, kind, position)
 		end
 	end
-	if Config.Damage.HitMarker then
+	if Config.HitMarker.Enabled then
 		spawnHitMarker(kind, position)
 	end
 	if hit.From then
@@ -1278,18 +1558,19 @@ function registerHit(entity, hit)
 		shatterShield(entity)
 	end
 end
+end
 
 ------------------------------------------------------------------ elimination
 
-local hiddenParts = {}
+hiddenParts = {}
 
 local function dissolve(entity)
 	local rootPart = entity.RootPart
 	if not rootPart then
 		return
 	end
-	local palette = { rgb(143, 233, 255), WHITE, rgb(169, 139, 255) }
-	local pieces, limit = {}, Config.Elimination.MaxCubes
+	local palette = Config.Elimination.CubeColors
+	local pieces, limit = {}, floor(Config.Elimination.MaxCubes * View.quality)
 	for _, part in ipairs(entity.Parts) do
 		local size = part.Size
 		local countX, countY = max(1, floor(size.X / 0.7)), max(1, floor(size.Y / 0.7))
@@ -1299,7 +1580,7 @@ local function dissolve(entity)
 					local x, y = ((ix - 0.5) / countX - 0.5) * size.X, ((iy - 0.5) / countY - 0.5) * size.Y
 					local edge = min(size.X / countX, size.Y / countY) * 0.9
 					table.insert(pieces, {
-						Part = takePart("Block", Vector3.new(edge, edge, edge), palette[#pieces % 3 + 1], Enum.Material.Neon, 0.15),
+						Part = takePart("Block", Vector3.new(edge, edge, edge), palette[#pieces % #palette + 1], Enum.Material.Neon, 0.15),
 						CFrame = part.CFrame * CFrame.new(x, y, 0),
 						Velocity = Vector3.new(math.random(-20, 20) / 10, math.random(10, 40) / 10, math.random(-20, 20) / 10),
 						Spin = math.random(-60, 60) / 10,
@@ -1318,6 +1599,9 @@ local function dissolve(entity)
 		end
 	end
 
+	if not Config.Elimination.LightBeam then
+		return
+	end
 	local bounds = entity.Bounds
 	local ground = rootPart.Position - Vector3.new(0, bounds[5] - bounds[2], 0)
 	local beam = takePart("Cylinder", Vector3.new(60, 3, 3), ICE, Enum.Material.Neon, 0.6)
@@ -1338,11 +1622,12 @@ local function dissolve(entity)
 	end)
 end
 
-local function buildBanner()
-	local big = look.BigDamage
+function buildBanner()
+	local settings = Config.Elimination
+	local big = settings.BannerStyle == "Big"
 	local root = new("Frame", {
 		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0.5, big and 0.72 or 0.78),
+		Position = UDim2.fromScale(0.5, settings.BannerY),
 		Size = UDim2.fromOffset(0, big and 104 or 34),
 		BackgroundColor3 = INK,
 		Visible = false,
@@ -1355,7 +1640,7 @@ local function buildBanner()
 			NumberSequenceKeypoint.new(1, 1),
 		}),
 	}, root)
-	local accent = big and KindColors.Headshot or rgb(95, 240, 180)
+	local accent = settings.BannerColor
 	local bars = {}
 	for index, y in ipairs(big and { 0, 1 } or { 0 }) do
 		bars[index] = new("Frame", {
@@ -1366,13 +1651,12 @@ local function buildBanner()
 		}, root)
 	end
 	local center = new("Frame", { BackgroundTransparency = 1, Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(0, 0) }, root)
-	local title, titleStroke = newText(center, big and 26 or 14, {
+	local title, titleStroke = newText(center, { Font = settings.BannerFont, TextSize = big and 26 or 14, Stroke = big and 3 or 1 }, {
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.fromOffset(0, big and -26 or 0),
 		TextColor3 = big and accent or WHITE,
 	})
-	local name, nameStroke = newText(center, 48, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(0, 16), Visible = big })
-	titleStroke.Thickness, nameStroke.Thickness = big and 3 or 1, 4
+	local name, nameStroke = newText(center, { Font = settings.BannerFont, TextSize = 48, Stroke = 4 }, { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromOffset(0, 16), Visible = big })
 	banner = {
 		Root = root, Bars = bars, Title = title, Name = name, Big = big,
 		Strokes = { titleStroke, nameStroke }, Scale = new("UIScale", {}, center),
@@ -1384,9 +1668,9 @@ local function showBanner(entity)
 		banner.Effect.Age = huge
 	end
 	local current = banner
-	current.Title.Text = current.Big and "ELIMINATED" or "Eliminated " .. entity.Name
+	current.Title.Text = current.Big and Config.Elimination.BannerText or "Eliminated " .. entity.Name
 	current.Name.Text = string.upper(entity.Name)
-	local width, life = current.Big and 620 or 280, 2.4
+	local width, life = current.Big and 620 or 280, Config.Elimination.BannerLife
 	local effect
 	effect = addEffect(life, function(age)
 		local alpha = min(clamp01(age * 8), clamp01((life - age) * 4))
@@ -1426,21 +1710,22 @@ function eliminate(entity)
 		showBanner(entity)
 	end
 	if Config.Elimination.Feed then
-		feed.Push(string.format('<font color="#5ff0b4">You</font>  +  <font color="#ff8076">%s</font>', Pure.escape(entity.Name)), rgb(255, 104, 96))
+		feed.Push(string.format('<font color="#ffffff">You</font>  +  <font color="#a0a0a0">%s</font>', Pure.escape(entity.Name)), grey(140))
 	end
 	if Config.Log.Enabled then
 		log.Push("Eliminated " .. Pure.escape(entity.Name), WHITE)
 	end
-	if Config.Shake then
-		shake = max(shake, 8)
-	end
+	shake = max(shake, 8 * Config.Shake)
+	View.punch = 1
 	ESP:PlaySound(Config.Sounds.Elimination)
+end
 end
 
 --------------------------------------------------------------- per-target step
 
-local raysLeft = 0
-local visibilityParams
+local raysLeft, visibilityParams, healthColor, updateEntity
+do
+raysLeft = 0
 
 local function checkVisible(entity)
 	local head = entity.Head
@@ -1449,36 +1734,31 @@ local function checkVisible(entity)
 	entity.Seen = result == nil or result.Instance:IsDescendantOf(entity.Model)
 end
 
-local function isFriendly(entity)
-	local player = entity.Player
-	return Config.TeamCheck and player ~= nil and player.Team ~= nil and player.Team == LocalPlayer.Team
-end
-
 local function setText(entity, label, key, text)
-	if label and entity.Text[key] ~= text then
+	if entity.Text[key] ~= text then
 		entity.Text[key] = text
 		label.Text = text
 	end
 end
 
 local function updateFlags(entity, view)
-	local used = 0
+	local used, settings = 0, view.S.Flags
 	for _, flag in ipairs(flags) do
-		if flag.Test(entity) then
+		if used < settings.Max and flag.Test(entity) then
 			used = used + 1
 			local pill = view.Pills[used]
 			if not pill then
 				local label = new("TextLabel", {
 					BackgroundColor3 = INK,
 					AutomaticSize = Enum.AutomaticSize.X,
-					Size = UDim2.fromOffset(0, 14),
-					Font = CLEAN,
-					TextSize = 10,
+					Size = UDim2.fromOffset(0, settings.TextSize + 4),
+					Font = Enum.Font[settings.Font],
+					TextSize = settings.TextSize,
 					LayoutOrder = used,
 				}, view.Flags)
 				new("UIPadding", { PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5) }, label)
 				new("UICorner", { CornerRadius = UDim.new(0, 3) }, label)
-				fades(view, label, "BackgroundTransparency", 0.2)
+				fades(view, label, "BackgroundTransparency", settings.Background and 0.2 or 1)
 				fades(view, label, "TextTransparency", 0)
 				view.Alpha = nil
 				pill = { Label = label, State = {} }
@@ -1496,9 +1776,10 @@ end
 
 -- Ten times a second: text, flags and anything that calls your own functions
 local function slowUpdate(entity, distance)
-	entity.Friendly = isFriendly(entity)
-	if providers.Shield then
-		local value, limit = providers.Shield(entity)
+	assignGroup(entity)
+	local readShield, readAmmo = entity.Options.Shield or providers.Shield, entity.Options.Ammo or providers.Ammo
+	if readShield then
+		local value, limit = readShield(entity)
 		local before = entity.Shield
 		entity.Shield, entity.MaxShield = value, max(1, limit or 100)
 		if value and before and value < before then
@@ -1512,94 +1793,192 @@ local function slowUpdate(entity, distance)
 			end
 		end
 	end
-	if providers.Ammo then
-		entity.AmmoValue, entity.AmmoMax = providers.Ammo(entity)
+	if readAmmo then
+		entity.AmmoValue, entity.AmmoMax = readAmmo(entity)
 	end
 
 	local view = entity.View
-	if not view then
+	if not view or not view.Shown then
 		return
 	end
-	setText(entity, view.Name, "Name", entity.Name)
-	if view.Info then
-		local text = Config.Info.Distance and round(distance) .. "m" or ""
-		local weapon = nil
-		if Config.Info.Weapon then
-			if providers.Weapon then
-				weapon = providers.Weapon(entity)
-			else
-				local tool = entity.Model:FindFirstChildOfClass("Tool")
-				weapon = tool and tool.Name
+	local S = view.S
+	local weapon
+	if providers.Weapon then
+		weapon = providers.Weapon(entity)
+	else
+		local tool = entity.Model:FindFirstChildOfClass("Tool")
+		weapon = tool and tool.Name
+	end
+	local metric = Config.Units == "Meters"
+	local player = entity.Player
+	local values = {
+		name = entity.Name, user = player and player.Name or entity.Name, weapon = weapon, group = entity.Group,
+		team = player and player.Team and player.Team.Name or nil,
+		distance = metric and round(distance * 0.28) .. "m" or round(distance) .. " studs",
+		shield = entity.Shield and round(entity.Shield) or nil,
+	}
+	if entity.Humanoid then
+		values.health, values.maxhealth = round(entity.Health), round(entity.MaxHealth)
+		values.percent = round(entity.Health / entity.MaxHealth * 100) .. "%"
+	end
+	entity.Weapon, entity.DistanceText = weapon, values.distance
+	if view.Name or view.Info then
+		for _, name in ipairs({ "Name", "Info" }) do
+			local style = S[name]
+			if view[name] then
+				local shown = {}
+				for key, value in pairs(values) do
+					local text = tostring(value)
+					text = style.Case == "Upper" and key ~= "distance" and string.upper(text) or style.Case == "Lower" and string.lower(text) or text
+					shown[key] = Pure.escape(text)
+				end
+				if shown.weapon and style.WeaponColor then
+					shown.weapon = '<font color="' .. Pure.hex(style.WeaponColor) .. '">' .. shown.weapon .. "</font>"
+				end
+				setText(entity, view[name], name, Pure.format(style.Format, shown))
 			end
 		end
-		if weapon then
-			text = text .. '  <font color="#cf96ff">' .. Pure.escape(string.upper(weapon)) .. "</font>"
-		end
-		setText(entity, view.Info, "Info", text)
 	end
 	if view.HealthText then
-		setText(entity, view.HealthText, "Health", entity.Humanoid and tostring(round(entity.Health)) or "")
+		setText(entity, view.HealthText, "Health", tostring(S.Health.NumberStyle == "Percent" and values.percent or values.health or ""))
+	end
+	if S.Text.ScaleWithDistance then
+		local scale = max(S.Text.MinScale, min(1, S.Text.FullSizeUntil / max(1, distance)))
+		for _, item in pairs(view.Labels) do
+			put(item, item.Label, "TextSize", round(item.Size * scale))
+		end
 	end
 	if view.Flags then
 		updateFlags(entity, view)
 	end
 end
 
-local function lerpState(entity, index)
-	local colors = Config.Colors
-	local color = colors.Hidden[index]:Lerp(colors.Visible[index], entity.VisibleStep)
-	return color:Lerp(colors.Target[index], entity.LockStep):Lerp(WHITE, entity.FlashStep * 0.8)
+function healthColor(settings, fraction)
+	if fraction > 0.5 then
+		return settings.MidColor:Lerp(settings.HighColor, fraction * 2 - 1)
+	end
+	return settings.LowColor:Lerp(settings.MidColor, fraction * 2)
 end
 
-local function updateColors(entity)
-	local visible, lock, flash = floor(entity.Visible * 20) / 20, floor(entity.Lock * 20) / 20, floor(entity.Flash * 10) / 10
-	if entity.VisibleStep ~= visible or entity.LockStep ~= lock or entity.FlashStep ~= flash then
-		entity.VisibleStep, entity.LockStep, entity.FlashStep = visible, lock, flash
-		entity.First, entity.Second = lerpState(entity, 1), lerpState(entity, 2)
+local updateColors
+do
+-- Each mode gives a coarse step; colours are only rebuilt when a step changes
+local function baseStep(entity, colors)
+	local mode = colors.Mode
+	if mode == "Health" then
+		return floor(entity.HealthShown * 20) / 20
+	elseif mode == "Distance" then
+		return floor(clamp01(entity.Distance / entity.S.MaxDistance) * 20) / 20
+	elseif mode == "Rainbow" then
+		return floor(clock * colors.RainbowSpeed % 1 * 60) / 60
+	elseif mode == "Team" then
+		return entity.Player and entity.Player.TeamColor.Color or 0
 	end
+	return 0
+end
+
+local function baseColors(entity, colors, step)
+	local mode = colors.Mode
+	if mode == "Static" then
+		return colors.Static[1], colors.Static[2]
+	elseif mode == "Health" then
+		local color = healthColor(entity.S.Health, step)
+		return color, color
+	elseif mode == "Distance" then
+		local color = colors.Near:Lerp(colors.Far, step)
+		return color, color
+	elseif mode == "Rainbow" then
+		return Color3.fromHSV(step, 0.75, 1), Color3.fromHSV((step + 0.2) % 1, 0.75, 1)
+	elseif mode == "Team" and step ~= 0 then
+		return step, step:Lerp(INK, 0.3)
+	end
+	return colors.Hidden[1]:Lerp(colors.Visible[1], entity.VisibleStep), colors.Hidden[2]:Lerp(colors.Visible[2], entity.VisibleStep)
+end
+
+function updateColors(entity)
+	local colors = entity.S.Colors
+	local visible, flash = floor(entity.Visible * 20) / 20, colors.HitFlash and floor(entity.Flash * 10) / 10 or 0
+	local lock = colors.TargetTint and floor(entity.Lock * 20) / 20 or 0
+	local base = baseStep(entity, colors)
+	if entity.VisibleStep ~= visible or entity.LockStep ~= lock or entity.FlashStep ~= flash or entity.BaseStep ~= base then
+		entity.VisibleStep, entity.LockStep, entity.FlashStep, entity.BaseStep = visible, lock, flash, base
+		local first, second = baseColors(entity, colors, base)
+		entity.First = first:Lerp(colors.Target[1], lock):Lerp(WHITE, flash * 0.8)
+		entity.Second = second:Lerp(colors.Target[2], lock):Lerp(WHITE, flash * 0.8)
+	end
+end
 end
 
 local function updateArrow(entity, right, depth, distance)
-	local settings = Config.Arrows
+	local settings = entity.S.Arrows
 	local shown = settings.Enabled and entity.Goal == 1 and distance < settings.MaxDistance
 	local arrow = entity.Arrow
 	if not shown then
 		if arrow then
 			put(arrow.State, arrow.Root, "Visible", false)
+			if arrow.Label then
+				put(arrow.LabelState, arrow.Label, "Visible", false)
+			end
 		end
 		return
 	end
 	if not arrow then
-		local root = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1, Size = UDim2.fromOffset(24, 24) }, layers.Hud)
+		local size = settings.Size
+		local root = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), BackgroundTransparency = 1, Size = UDim2.fromOffset(size, size) }, layers.Hud)
 		local bars = {}
-		for side = -1, 1, 2 do -- two bars meeting at the tip
-			table.insert(bars, new("Frame", {
+		local function shape(x, y, width, height, rotation)
+			local bar = new("Frame", {
 				AnchorPoint = Vector2.new(0.5, 0.5),
-				Position = UDim2.fromOffset(12 + side * 4.5, 10),
-				Size = UDim2.fromOffset(15, 4),
-				Rotation = side * 50,
-			}, root))
+				Position = UDim2.fromOffset(size / 2 + x, size / 2 + y),
+				Size = UDim2.fromOffset(width, height),
+				Rotation = rotation,
+			}, root)
+			table.insert(bars, bar)
+			return bar
+		end
+		if settings.Style == "Chevron" then -- two bars meeting at the tip
+			shape(-size * 0.19, 0, size * 0.62, size / 6, -50)
+			shape(size * 0.19, 0, size * 0.62, size / 6, 50)
+		elseif settings.Style == "Bar" then
+			shape(0, 0, size * 1.6, size / 6, 0)
+		else
+			new("UICorner", { CornerRadius = UDim.new(1, 0) }, shape(0, 0, size / 2, size / 2, 0))
 		end
 		arrow = { Root = root, Bars = bars, State = {} }
+		if settings.Distance then
+			arrow.Label = newText(layers.Hud, { Font = "GothamBold", TextSize = 11, Stroke = 1 }, { AnchorPoint = Vector2.new(0.5, 0.5) })
+			arrow.LabelState = {}
+		end
 		entity.Arrow = arrow
 	end
 	local angle = atan2(right, depth)
-	local reach = settings.Radius + 4 * sin(clock * 4)
+	local reach = settings.Radius + (settings.Pulse and 4 * sin(clock * 4) or 0)
 	put(arrow.State, arrow.Root, "Visible", true)
 	arrow.Root.Position = UDim2.fromOffset(View.midX + sin(angle) * reach, View.midY - cos(angle) * reach)
 	put(arrow.State, arrow.Root, "Rotation", round(deg(angle)))
-	if arrow.Color ~= entity.First then
-		arrow.Color = entity.First
+	if arrow.Label then
+		local inner = reach - settings.Size
+		put(arrow.LabelState, arrow.Label, "Visible", true)
+		put(arrow.LabelState, arrow.Label, "Text", round(Config.Units == "Meters" and distance * 0.28 or distance) .. (Config.Units == "Meters" and "m" or ""))
+		arrow.Label.Position = UDim2.fromOffset(View.midX + sin(angle) * inner, View.midY - cos(angle) * inner)
+	end
+	local color = settings.Color or entity.First
+	local fade = settings.FadeWithDistance and floor(distance / settings.MaxDistance * 8) / 10 or 0
+	if arrow.Color ~= color or arrow.Fade ~= fade then
+		arrow.Color, arrow.Fade = color, fade
 		for _, bar in ipairs(arrow.Bars) do
-			bar.BackgroundColor3 = entity.First
+			bar.BackgroundColor3 = color
+			bar.BackgroundTransparency = fade
 		end
 	end
 end
 
+local update3DBox
+do
 local EDGES = { { 1, 2 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, { 1, 3 }, { 2, 4 }, { 5, 7 }, { 6, 8 }, { 1, 5 }, { 2, 6 }, { 3, 7 }, { 4, 8 } }
 local cornerX, cornerY, cornerD = {}, {}, {}
 
-local function update3DBox(entity, view)
+function update3DBox(entity, view)
 	local bounds = entity.Bounds
 	local basis = Pure.basis(scratchBasis, entity.RootPart.CFrame:GetComponents())
 	local index = 0
@@ -1621,6 +2000,7 @@ local function update3DBox(entity, view)
 		local a, b = pair[1], pair[2]
 		moveLineLocal(view.Edges[edge], cornerX[a], cornerY[a], cornerD[a], cornerX[b], cornerY[b], cornerD[b])
 	end
+end
 end
 
 -- Camera-space data for each body part, stored flat: x, y, depth, up axis
@@ -1647,12 +2027,13 @@ end
 
 local function updateSkeleton(entity, view, near)
 	local cache = entity.Cache
-	local color, thickness = WHITE, Config.Skeleton.Thickness
+	local settings = view.S.Skeleton
+	local color, thickness = settings.Color or view.First, settings.Thickness
 	for index, bone in ipairs(entity.Bones) do
 		local line = view.Bones[index]
 		if not line then
 			line = newLine(view.Lines, thickness, color)
-			fades(view, line.Frame, "BackgroundTransparency", 0.2)
+			fades(view, line.Frame, "BackgroundTransparency", settings.Transparency)
 			view.Alpha = nil
 			view.Bones[index] = line
 		end
@@ -1683,7 +2064,7 @@ local function updateSkeleton(entity, view, near)
 	end
 end
 
-local function updateEntity(entity, dt, cursorX, cursorY)
+function updateEntity(entity, dt, cursorX, cursorY)
 	if entity.Dirty then
 		scanModel(entity)
 	end
@@ -1698,19 +2079,24 @@ local function updateEntity(entity, dt, cursorX, cursorY)
 	entity.Distance, entity.Right, entity.Depth = distance, right, depth
 
 	if clock >= entity.NextSlow then
-		entity.NextSlow = clock + 0.1
+		entity.NextSlow = clock + 1 / Config.RefreshRate
 		slowUpdate(entity, distance)
 	end
 
+	local S = entity.S
 	-- a target that misses out on this frame's ray budget is first in line next frame
-	if raysLeft > 0 and clock >= entity.NextRay and distance < Config.MaxDistance and not entity.Dead and not entity.Friendly then
+	if raysLeft > 0 and clock >= entity.NextRay and distance < S.MaxDistance and not entity.Dead and not entity.Hidden then
 		raysLeft = raysLeft - 1
 		entity.NextRay = clock + 0.1
 		checkVisible(entity)
 	end
 
-	local goal = Config.Enabled and not entity.Dead and not entity.Friendly and distance < Config.MaxDistance and 1 or 0
+	local goal = Config.Enabled and not entity.Dead and not entity.Hidden and distance < S.MaxDistance and 1 or 0
 	entity.Goal = goal
+	if goal == 0 and entity.Show == 0 then -- hidden and settled: nothing to draw
+		releaseView(entity)
+		return updateArrow(entity, right, depth, distance)
+	end
 	entity.Show = ease(entity.Show, goal, goal == 1 and 7 or 14, dt)
 	entity.Flash = ease(entity.Flash, 0, 9, dt)
 	entity.Lock = ease(entity.Lock, entity == target and 1 or 0, 9, dt)
@@ -1725,24 +2111,51 @@ local function updateEntity(entity, dt, cursorX, cursorY)
 		return updateArrow(entity, right, depth, distance)
 	end
 
-	local near = distance < Config.DetailDistance
+	local near = distance < S.DetailDistance
+	local radius = entity.Radius
+	local possible = depth + radius > NEAR
+		and abs(right) < depth * View.tanX + radius * View.padX
+		and abs(up) < depth * View.tanY + radius * View.padY
 	local left, rightEdge, top, bottom = huge, -huge, huge, -huge
-	if depth > NEAR or near then
-		if near then
-			left, rightEdge, top, bottom = measureParts(entity)
-			local head = (entity.HeadIndex - 1) * 6
-			if entity.Cache[head + 3] > NEAR then
-				entity.HeadX, entity.HeadY = toScreen(entity.Cache[head + 1], entity.Cache[head + 2], entity.Cache[head + 3])
-			else
-				left = huge
-			end
+	local reused = false
+	if possible and near and entity.OffDepth and entity.View and depth > NEAR and distance > Config.Performance.HalfRateDistance * View.quality then
+		entity.Reuse = not entity.Reuse
+		reused = entity.Reuse
+	end
+	if reused then
+		-- slide and scale last frame's measurements with the root part
+		local x, y = toScreen(right, up, depth)
+		local ratio = entity.OffDepth / depth
+		left, rightEdge = x + entity.OffLeft * ratio, x + entity.OffRight * ratio
+		top, bottom = y + entity.OffTop * ratio, y + entity.OffBottom * ratio
+		entity.HeadX, entity.HeadY = x + entity.OffHeadX * ratio, y + entity.OffHeadY * ratio
+	elseif possible and near then
+		left, rightEdge, top, bottom = measureParts(entity)
+		local head = (entity.HeadIndex - 1) * 6
+		if entity.Cache[head + 3] > NEAR then
+			entity.HeadX, entity.HeadY = toScreen(entity.Cache[head + 1], entity.Cache[head + 2], entity.Cache[head + 3])
 		else
+			left = huge
+		end
+		if S.Box.Fit == "Fixed" and depth > NEAR and left < huge then -- steady size: ignores swinging arms and legs
 			local bounds, scale = entity.Bounds, View.focal / depth
 			local x, y = toScreen(right, up + bounds[2], depth)
-			local halfWidth = max(bounds[4], bounds[6]) * scale
-			left, rightEdge, top, bottom = x - halfWidth, x + halfWidth, y - bounds[5] * scale, y + bounds[5] * scale
-			entity.HeadX, entity.HeadY = x, top + (bottom - top) * 0.1
+			left, rightEdge = x - bounds[4] * scale, x + bounds[4] * scale
+			top, bottom = y - bounds[5] * scale, y + bounds[5] * scale
 		end
+		entity.OffDepth = nil
+		if left < huge and depth > NEAR then
+			local x, y = toScreen(right, up, depth)
+			entity.OffDepth = depth
+			entity.OffLeft, entity.OffRight, entity.OffTop, entity.OffBottom = left - x, rightEdge - x, top - y, bottom - y
+			entity.OffHeadX, entity.OffHeadY = entity.HeadX - x, entity.HeadY - y
+		end
+	elseif possible and depth > NEAR then
+		local bounds, scale = entity.Bounds, View.focal / depth
+		local x, y = toScreen(right, up + bounds[2], depth)
+		local halfWidth = max(bounds[4], bounds[6]) * scale
+		left, rightEdge, top, bottom = x - halfWidth, x + halfWidth, y - bounds[5] * scale, y + bounds[5] * scale
+		entity.HeadX, entity.HeadY = x, top + (bottom - top) * 0.1
 	end
 	local onScreen = left < View.width and rightEdge > 0 and top < View.height and bottom > 0
 	entity.OnScreen = onScreen
@@ -1755,14 +2168,15 @@ local function updateEntity(entity, dt, cursorX, cursorY)
 	end
 
 	local view = entity.View
-	if view and view.Version ~= viewVersion then
+	if view and view.S ~= S then
 		releaseView(entity)
 		view = nil
 	end
 	if not view then
-		view = acquireView()
+		view = acquireView(S)
 		entity.View = view
 		entity.Text = {}
+		showView(view, true)
 		slowUpdate(entity, distance)
 	end
 	showView(view, true)
@@ -1775,11 +2189,11 @@ local function updateEntity(entity, dt, cursorX, cursorY)
 	end
 	entity.Dim = ease(entity.Dim, dimGoal, 10, dt)
 	-- fades out over the last fifth of the range instead of popping
-	local far = clamp01((1 - distance / Config.MaxDistance) * 5)
+	local far = clamp01((1 - distance / S.MaxDistance) * 5)
 	setAlpha(view, entity.Show * entity.Dim * far)
 
 	-- children are laid out relative to Root, so moving a target is two writes
-	local pad = Config.Padding
+	local pad = S.Padding
 	local grow = entity.Dead and 1 or 0.55 + 0.45 * entity.Show
 	local width, height = max(6, rightEdge - left + pad * 2) * grow, max(8, bottom - top + pad * 2) * grow
 	local x, y = round((left + rightEdge) / 2 - width / 2), round((top + bottom) / 2 - height / 2)
@@ -1794,7 +2208,7 @@ local function updateEntity(entity, dt, cursorX, cursorY)
 	end
 
 	if view.Health then
-		showBar(view.Health, entity.Humanoid ~= nil)
+		showBar(view.Health, entity.Humanoid ~= nil and not (S.Health.HideFull and entity.HealthTrail >= 0.995))
 		local fraction = clamp01(entity.Health / entity.MaxHealth)
 		if fraction < entity.HealthShown and entity.HealthTrail <= entity.HealthShown + 0.01 then
 			entity.TrailWait = 0.35
@@ -1805,11 +2219,11 @@ local function updateEntity(entity, dt, cursorX, cursorY)
 			entity.HealthTrail = max(entity.HealthShown, ease(entity.HealthTrail, entity.HealthShown, 5, dt))
 		end
 		local shown = view.Health.Value
-		setBar(view.Health, entity.HealthShown, Config.Health.Trail and entity.HealthTrail or 0)
+		setBar(view.Health, entity.HealthShown, S.Health.Trail and entity.HealthTrail or 0)
 		if shown ~= view.Health.Value then
-			view.Health.Fill.BackgroundColor3 = rgb(Pure.healthColor(view.Health.Value))
-			if view.HealthText and not look.TopBars then
-				view.HealthText.Position = UDim2.new(0, -12, 1 - view.Health.Value, 0)
+			view.Health.Fill.BackgroundColor3 = healthColor(S.Health, view.Health.Value)
+			if view.NumberX then
+				view.HealthText.Position = UDim2.new(view.NumberX.Scale, view.NumberX.Offset, 1 - view.Health.Value, 0)
 			end
 		end
 	end
@@ -1840,40 +2254,59 @@ local function updateEntity(entity, dt, cursorX, cursorY)
 		end
 	end
 
-	if view.Edges then
+	if S.Box.GradientSpin ~= 0 then
+		local angle = round(S.Box.GradientRotation + clock * S.Box.GradientSpin) % 360
+		if view.Spin ~= angle then
+			view.Spin = angle
+			if view.FillGradient then
+				view.FillGradient.Rotation = angle
+			end
+			if view.EdgeGradient then
+				view.EdgeGradient.Rotation = angle
+			end
+		end
+	end
+	if view.Edges and not reused then
 		update3DBox(entity, view)
 	end
-	if view.Bones then
-		updateSkeleton(entity, view, near)
+	if view.Bones and not reused then
+		updateSkeleton(entity, view, near and distance < S.Skeleton.MaxDistance * View.quality)
 	end
 	if view.LookLine then
 		local head = entity.Head
-		moveLineWorld(view.LookLine, head.Position, head.Position + head.CFrame.LookVector * Config.LookLine.Length)
+		moveLineWorld(view.LookLine, head.Position, head.Position + head.CFrame.LookVector * S.LookLine.Length)
 	end
 	if view.Tracer then
-		local origin = Config.Tracer.Origin
+		local origin, aim = S.Tracer.Origin, S.Tracer.Target
 		local fromX = origin == "Cursor" and cursorX or View.midX
-		local fromY = origin == "Cursor" and cursorY or origin == "Center" and View.midY or View.height
-		moveLine(view.Tracer, fromX, fromY, x + width / 2, y + height)
+		local fromY = origin == "Cursor" and cursorY or origin == "Center" and View.midY or origin == "Top" and 0 or View.height
+		local toX, toY = x + width / 2, aim == "Center" and y + height / 2 or y + height
+		if aim == "Head" then
+			toX, toY = entity.HeadX, entity.HeadY
+		end
+		moveLine(view.Tracer, fromX, fromY, toX, toY)
 	end
 end
 
 ------------------------------------------------------------------------- chams
+end
 
+local stepChams
+do
 local nextChams = 0
 
 local function nearer(a, b)
 	return (a.Distance or huge) < (b.Distance or huge)
 end
 
-local function stepChams()
+function stepChams()
 	-- the engine only draws a limited number of highlights: keep them on the nearest
 	if clock >= nextChams then
 		nextChams = clock + 0.25
 		local order = {}
 		for _, entity in ipairs(entityList) do
 			entity.WantsChams = false
-			if Config.Chams.Enabled and entity.View and entity.OnScreen then
+			if entity.S.Chams.Enabled and entity.View and entity.OnScreen then
 				table.insert(order, entity)
 			end
 		end
@@ -1884,11 +2317,11 @@ local function stepChams()
 	end
 	for _, entity in ipairs(entityList) do
 		local highlight = entity.Highlight
-		local shown = entity.WantsChams and entity.View ~= nil and entity.Show > 0.01
+		local chams = entity.S.Chams
+		local shown = entity.WantsChams and entity.View ~= nil and entity.Show > 0.01 and not (chams.Mode == "Hidden" and entity.Seen)
 		if shown and not highlight then
 			highlight = new("Highlight", {
 				Adornee = entity.Model,
-				DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
 				Enabled = false,
 			}, highlightFolder)
 			entity.Highlight, entity.ChamState = highlight, {}
@@ -1898,22 +2331,28 @@ local function stepChams()
 			put(state, highlight, "Enabled", shown == true)
 			if shown then
 				local alpha = entity.View.Alpha or 1
-				local fill = Config.Chams.FillTransparency * (1 - 0.6 * entity.FlashStep)
-				put(state, highlight, "FillColor", entity.Second)
-				put(state, highlight, "OutlineColor", entity.First)
+				local pulse = chams.Pulse > 0 and chams.Pulse * floor(sin(clock * 3) * 10) / 10 or 0
+				local fill = clamp01(chams.FillTransparency * (1 - 0.6 * entity.FlashStep) + pulse)
+				put(state, highlight, "DepthMode", Enum.HighlightDepthMode[chams.Mode == "Visible" and "Occluded" or "AlwaysOnTop"])
+				put(state, highlight, "FillColor", chams.FillColor or entity.Second)
+				put(state, highlight, "OutlineColor", chams.OutlineColor or entity.First)
 				put(state, highlight, "FillTransparency", 1 - (1 - fill) * alpha)
-				put(state, highlight, "OutlineTransparency", 1 - (1 - Config.Chams.OutlineTransparency) * alpha)
+				put(state, highlight, "OutlineTransparency", 1 - (1 - chams.OutlineTransparency) * alpha)
 			end
 		end
 	end
 end
+end
 
 ------------------------------------------------------------- FOV ring and lock
 
-local fov, lockRing
+local fov
+local threeColors, buildFov, stepFov, buildLock, stepLock
+do
+local lockRing
 ESP.FOVRadius = 0
 
-local function threeColors(colors)
+function threeColors(colors)
 	return ColorSequence.new({
 		ColorSequenceKeypoint.new(0, colors[1]),
 		ColorSequenceKeypoint.new(0.5, colors[2] or colors[1]),
@@ -1921,7 +2360,7 @@ local function threeColors(colors)
 	})
 end
 
-local function buildFov()
+function buildFov()
 	if fov then
 		fov.Root:Destroy()
 		fov.Snap.Frame:Destroy()
@@ -1939,7 +2378,7 @@ local function buildFov()
 		fill.BackgroundTransparency = 0
 		fill.BackgroundColor3 = WHITE
 		new("UICorner", { CornerRadius = UDim.new(1, 0) }, fill)
-		table.insert(fov.Gradients, new("UIGradient", { Transparency = NumberSequence.new(0.84, 1) }, fill))
+		table.insert(fov.Gradients, new("UIGradient", { Transparency = NumberSequence.new(settings.FillTransparency, 1) }, fill))
 	end
 
 	local comet = NumberSequence.new({
@@ -1959,19 +2398,19 @@ local function buildFov()
 	end
 
 	if settings.Glow then
-		ring(settings.Thickness + 10, 0.92)
-		ring(settings.Thickness + 5, 0.82)
+		ring(settings.Thickness + settings.GlowSize, 0.92)
+		ring(settings.Thickness + settings.GlowSize / 2, 0.82)
 	end
 	if settings.Style == "Segments" then
 		-- positioned by scale, so spinning is one Rotation write on the parent
 		fov.Dial = holder(root, "Dial")
 		fov.Segments = {}
-		for index = 1, 32 do
-			local angle = (index - 1) / 32 * 360
+		for index = 1, settings.SegmentCount do
+			local angle = (index - 1) / settings.SegmentCount * 360
 			fov.Segments[index] = new("Frame", {
 				AnchorPoint = Vector2.new(0.5, 0.5),
 				Position = UDim2.fromScale(0.5 + cos(rad(angle)) * 0.5, 0.5 + sin(rad(angle)) * 0.5),
-				Size = UDim2.fromOffset(settings.Thickness, 12),
+				Size = UDim2.fromOffset(settings.Thickness, settings.SegmentLength),
 				Rotation = angle,
 			}, fov.Dial)
 		end
@@ -1994,7 +2433,7 @@ local function paintFov(blend)
 	end
 	fov.SnapGradient.Color = sequence
 	for index, segment in ipairs(fov.Segments or {}) do
-		local t = abs((index - 1) / 16 - 1) -- there and back, so the loop has no seam
+		local t = abs((index - 1) / #fov.Segments * 2 - 1) -- there and back, so the loop has no seam
 		segment.BackgroundColor3 = t < 0.5 and colors[1]:Lerp(colors[2], t * 2) or colors[2]:Lerp(colors[3], t * 2 - 1)
 	end
 end
@@ -2020,7 +2459,7 @@ local function pickTarget(x, y, radius)
 	return best
 end
 
-local function stepFov(dt, x, y)
+function stepFov(dt, x, y)
 	local settings = Config.FOV
 	local radius = settings.Unit == "Degrees" and tan(rad(settings.Radius)) * View.focal or settings.Radius
 	ESP.FOVRadius = radius
@@ -2053,7 +2492,7 @@ local function stepFov(dt, x, y)
 		fov.X, fov.Y = cx, cy
 		fov.Root.Position = UDim2.fromOffset(cx, cy)
 	end
-	put(fov.State, fov.Root, "Visible", Config.Enabled)
+	put(fov.State, fov.Root, "Visible", Config.Enabled and (target ~= nil or not settings.OnlyWithTarget))
 	local angle = round(clock * settings.Spin * (1 + fov.Blend)) % 360
 	if settings.Spin ~= 0 and fov.Angle ~= angle then
 		fov.Angle = angle
@@ -2077,8 +2516,8 @@ local function stepFov(dt, x, y)
 	end
 end
 
-local function buildLock()
-	local outer, inner = newCircle(layers.Hud, 2, 0), newCircle(layers.Hud, 1, 0.3)
+function buildLock()
+	local outer, inner = newCircle(layers.Hud, Config.Lock.Thickness, 0), newCircle(layers.Hud, 1, 0.3)
 	local gap = NumberSequence.new({
 		NumberSequenceKeypoint.new(0, 0),
 		NumberSequenceKeypoint.new(0.3, 0),
@@ -2092,84 +2531,152 @@ local function buildLock()
 	lockRing = { outer, inner }
 end
 
-local function stepLock()
+function stepLock()
 	local shown = Config.Lock.Enabled and target ~= nil and target.OnScreen and target.View ~= nil
 	for index, circle in ipairs(lockRing) do
+		shown = shown and (index == 1 or Config.Lock.InnerRing)
 		put(circle.State, circle.Frame, "Visible", shown)
 		if shown then
 			local open = 1 - target.Lock
-			local base = max(12, View.focal / max(1, target.Depth) * 0.95)
+			local base = max(12, View.focal / max(1, target.Depth) * 0.95 * Config.Lock.Size)
 			local size = round((base * (index == 1 and 1.25 or 1.05) + open * 40) * 2)
 			circle.Frame.Position = UDim2.fromOffset(target.HeadX, target.HeadY)
 			if circle.Size ~= size then
 				circle.Size = size
 				circle.Frame.Size = UDim2.fromOffset(size, size)
 			end
-			circle.Gradient.Rotation = (index == 1 and 1 or -1) * (clock * 120 % 360)
-			put(circle.State, circle.Stroke, "Color", index == 1 and target.First or WHITE)
+			circle.Gradient.Rotation = (index == 1 and 1 or -1) * (clock * Config.Lock.Spin % 360)
+			put(circle.State, circle.Stroke, "Color", Config.Lock.Color or index == 1 and target.First or WHITE)
 		end
 	end
+end
 end
 
 ------------------------------------------------------- radar, watermark, throw
 
-local radar, watermark, throw
+local hud = {} -- Radar, Watermark, Panel, Crosshair
+local throw
 
-local function buildHud()
-	log = newToasts(layers.Hud, {
-		AnchorPoint = Vector2.new(0, 0), BackgroundTransparency = 1, Position = UDim2.new(0, 16, 0, Config.Radar.Size + 76), Size = UDim2.fromOffset(300, 120),
-	}, 21, 5, 6)
-	feed = newToasts(layers.Hud, {
-		AnchorPoint = Vector2.new(1, 0), BackgroundTransparency = 1, Position = UDim2.new(1, -16, 0, 88), Size = UDim2.fromOffset(300, 120),
-	}, 25, 5, 6)
+local buildHud
+do
+local function corner(settings, width, height)
+	local right = settings.Side == "Right" and 1 or 0
+	return {
+		AnchorPoint = Vector2.new(right, 0),
+		Position = UDim2.new(right, right == 1 and -settings.X or settings.X, 0, settings.Y),
+		Size = UDim2.fromOffset(width, height),
+		BackgroundColor3 = INK,
+	}
+end
+
+local function buildRadar(settings)
+	local size = settings.Size
+	local root = new("Frame", corner(settings, size, size), layers.Hud)
+	root.BackgroundTransparency = settings.Transparency
+	local circle = settings.Shape == "Circle"
+	new("UICorner", { CornerRadius = circle and UDim.new(1, 0) or UDim.new(0, 6) }, root)
+	local edge = new("UIStroke", { Color = WHITE, Thickness = 1.5 }, root)
+	local colors = Config.Colors.Visible
+	new("UIGradient", { Color = ColorSequence.new(colors[1], colors[2]), Rotation = 45 }, edge)
+	for _, scale in ipairs({ 0.33, 0.66 }) do
+		local ring = newCircle(root, 1, 0.85)
+		ring.Frame.Position, ring.Frame.Size = UDim2.fromScale(0.5, 0.5), UDim2.fromScale(scale, scale)
+	end
+	hud.Radar = { Root = root, Next = 0 }
+	if settings.Sweep then
+		hud.Radar.Sweep = holder(root, "Sweep")
+		local hand = new("Frame", {
+			AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(0.5, -2, 0, 2), BackgroundColor3 = colors[1],
+		}, hud.Radar.Sweep)
+		new("UIGradient", { Transparency = NumberSequence.new(1, 0.2) }, hand)
+	end
+	new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(6, 6), BackgroundColor3 = WHITE, Rotation = 45 }, root)
+end
+
+local function buildWatermark(settings)
+	local root = new("TextLabel", corner(settings, 0, 22), layers.Hud)
+	root.AutomaticSize = Enum.AutomaticSize.X
+	root.BackgroundTransparency, root.Font, root.TextSize, root.TextColor3, root.Text = 0.15, Enum.Font.GothamBold, 12, WHITE, ""
+	new("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, root)
+	new("UICorner", { CornerRadius = UDim.new(0, 4) }, root)
+	local stroke = new("UIStroke", { Color = WHITE, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, root)
+	new("UIGradient", { Color = threeColors(Config.FOV.Colors) }, stroke)
+	hud.Watermark = { Root = root, Next = 0, Frames = 0, Time = 0 }
+end
+
+local function buildPanel(settings)
+	local root = new("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(settings.X, settings.Y), Size = UDim2.fromOffset(settings.Width, 58),
+		BackgroundColor3 = INK, BackgroundTransparency = 0.2, Visible = false,
+	}, layers.Hud)
+	new("UICorner", { CornerRadius = UDim.new(0, 8) }, root)
+	local gradient = new("UIGradient", { Rotation = 20 }, new("UIStroke", { Color = WHITE, Thickness = 1.5 }, root))
+	local name = newText(root, { Font = "GothamBold", TextSize = 15, Stroke = 0 }, { Position = UDim2.fromOffset(12, 9) })
+	local info = newText(root, { Font = "GothamBold", TextSize = 12, Stroke = 0, Color = grey(170) }, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 11) })
+	local bar = newBar({ Root = root, Fades = {} }, false, { Position = UDim2.new(0, 12, 1, -20), Size = UDim2.new(1, -24, 0, 9) }, WHITE, 0)
+	hud.Panel = { Root = root, Gradient = gradient, Name = name, Info = info, Bar = bar, State = {}, NameState = {}, InfoState = {}, Scale = new("UIScale", {}, root), Shown = 0 }
+end
+
+local function buildCrosshair(settings)
+	local root = new("Frame", { BackgroundTransparency = 1, Size = UDim2.fromOffset(0, 0), Rotation = settings.Rotation }, layers.Hud)
+	local pieces = {}
+	local function piece(width, height)
+		local frame = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(width, height), BackgroundColor3 = settings.Color }, root)
+		if settings.Outline then
+			new("UIStroke", { Color = INK, Thickness = 1 }, frame)
+		end
+		table.insert(pieces, frame)
+		return frame
+	end
+	local arms = {}
+	for _, direction in ipairs({ { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }) do
+		if not (settings.TShape and direction[2] == -1) then
+			local flat = direction[2] == 0
+			local arm = piece(flat and settings.Length or settings.Thickness, flat and settings.Thickness or settings.Length)
+			table.insert(arms, { arm, direction[1], direction[2] })
+		end
+	end
+	if settings.Dot then
+		piece(settings.Thickness, settings.Thickness)
+	end
+	hud.Crosshair = { Root = root, Arms = arms, Pieces = pieces, State = {} }
+end
+
+function buildHud()
+	log, feed = newToasts(layers.Hud, Config.Log), newToasts(layers.Hud, Config.Feed)
 	buildBanner()
 	buildLock()
-
 	if Config.Radar.Enabled then
-		local size = Config.Radar.Size
-		local root = new("Frame", {
-			Position = UDim2.fromOffset(16, 60), Size = UDim2.fromOffset(size, size), BackgroundColor3 = INK, BackgroundTransparency = 0.25,
-		}, layers.Hud)
-		new("UICorner", { CornerRadius = UDim.new(1, 0) }, root)
-		local edge = new("UIStroke", { Color = WHITE, Thickness = 1.5 }, root)
-		new("UIGradient", { Color = ColorSequence.new(Config.Colors.Visible[1], Config.Colors.Visible[2]), Rotation = 45 }, edge)
-		for _, scale in ipairs({ 0.33, 0.66 }) do
-			local circle = newCircle(root, 1, 0.85)
-			circle.Frame.Position, circle.Frame.Size = UDim2.fromScale(0.5, 0.5), UDim2.fromScale(scale, scale)
-		end
-		local sweep = holder(root, "Sweep")
-		local hand = new("Frame", {
-			AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.new(0.5, -2, 0, 2), BackgroundColor3 = Config.Colors.Visible[1],
-		}, sweep)
-		new("UIGradient", { Transparency = NumberSequence.new(1, 0.2) }, hand)
-		new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(6, 6), BackgroundColor3 = WHITE, Rotation = 45 }, root)
-		radar = { Root = root, Sweep = sweep, Next = 0 }
+		buildRadar(Config.Radar)
 	end
-
 	if Config.Watermark.Enabled then
-		local root = new("TextLabel", {
-			AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -16, 0, 60), Size = UDim2.fromOffset(0, 22), AutomaticSize = Enum.AutomaticSize.X,
-			BackgroundColor3 = INK, BackgroundTransparency = 0.15, Font = CLEAN, TextSize = 12, TextColor3 = WHITE, Text = "",
-		}, layers.Hud)
-		new("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, root)
-		new("UICorner", { CornerRadius = UDim.new(0, 4) }, root)
-		local stroke = new("UIStroke", { Color = WHITE, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, root)
-		new("UIGradient", { Color = threeColors(Config.FOV.Colors) }, stroke)
-		watermark = { Root = root, Next = 0, Frames = 0, Time = 0 }
+		buildWatermark(Config.Watermark)
 	end
+	if Config.TargetPanel.Enabled then
+		buildPanel(Config.TargetPanel)
+	end
+	if Config.Crosshair.Enabled then
+		buildCrosshair(Config.Crosshair)
+	end
+end
 end
 
 local function stepRadar()
+	local radar, settings = hud.Radar, Config.Radar
 	if not radar or clock < radar.Next then
 		return
 	end
 	radar.Next = clock + 1 / 30
-	radar.Sweep.Rotation = clock * 90 % 360
-	local size, range = Config.Radar.Size, Config.Radar.Range
+	if radar.Sweep then
+		radar.Sweep.Rotation = clock * 90 % 360
+	end
+	local half, range = settings.Size / 2, settings.Range
 	-- flat forward direction, so looking up or down does not shrink the map
 	local lx, lz = View.lx, View.lz
 	local length = sqrt(lx * lx + lz * lz)
-	if length < 0.01 then
+	if not settings.Rotate then
+		lx, lz, length = 0, -1, 1
+	elseif length < 0.01 then
 		return
 	end
 	lx, lz = lx / length, lz / length
@@ -2177,7 +2684,7 @@ local function stepRadar()
 		local shown = entity.Goal == 1 and entity.Distance < range and entity.RootPart ~= nil
 		local dot = entity.Dot
 		if shown and not dot then
-			dot = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(6, 6) }, radar.Root)
+			dot = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(settings.DotSize, settings.DotSize) }, radar.Root)
 			new("UICorner", { CornerRadius = UDim.new(1, 0) }, dot)
 			entity.Dot, entity.DotState = dot, {}
 		end
@@ -2187,8 +2694,7 @@ local function stepRadar()
 				local position = entity.RootPart.Position
 				local dx, dz = position.X - View.px, position.Z - View.pz
 				local forward, side = dx * lx + dz * lz, dz * lx - dx * lz
-				local x, y = round(size / 2 + side / range * (size / 2 - 5)), round(size / 2 - forward / range * (size / 2 - 5))
-				put(entity.DotState, dot, "Position", UDim2.fromOffset(x, y))
+				put(entity.DotState, dot, "Position", UDim2.fromOffset(round(half + side / range * (half - 5)), round(half - forward / range * (half - 5))))
 				put(entity.DotState, dot, "BackgroundColor3", entity.First)
 			end
 		end
@@ -2196,14 +2702,79 @@ local function stepRadar()
 end
 
 local function stepWatermark(dt)
+	local watermark = hud.Watermark
 	if not watermark then
 		return
 	end
 	watermark.Frames, watermark.Time = watermark.Frames + 1, watermark.Time + dt
 	if clock >= watermark.Next then
 		watermark.Next = clock + 0.5
-		watermark.Root.Text = string.format("%s  |  %d fps  |  %d ms", Config.Watermark.Text, round(watermark.Frames / max(0.001, watermark.Time)), round(LocalPlayer:GetNetworkPing() * 1000))
+		watermark.Root.Text = Pure.format(Config.Watermark.Format, {
+			fps = round(watermark.Frames / max(0.001, watermark.Time)),
+			ping = round(LocalPlayer:GetNetworkPing() * 1000),
+			targets = viewCount,
+			time = os.date("%H:%M"),
+		})
 		watermark.Frames, watermark.Time = 0, 0
+	end
+end
+
+local function stepPanel(dt)
+	local panel = hud.Panel
+	if not panel then
+		return
+	end
+	local shown = target ~= nil and target.Goal == 1
+	panel.Shown = ease(panel.Shown, shown and 1 or 0, 14, dt)
+	put(panel.State, panel.Root, "Visible", panel.Shown > 0.02)
+	put(panel.State, panel.Scale, "Scale", max(0.02, floor(panel.Shown * 50) / 50))
+	if shown then
+		put(panel.NameState, panel.Name, "Text", target.Name)
+		local health = target.Humanoid and round(target.Health) .. " HP" or ""
+		put(panel.InfoState, panel.Info, "Text", Pure.format("{health}  {weapon}  {distance}", { health = health, weapon = target.Weapon, distance = target.DistanceText }))
+		local before = panel.Bar.Value
+		setBar(panel.Bar, target.HealthShown, target.HealthTrail)
+		if before ~= panel.Bar.Value then
+			panel.Bar.Fill.BackgroundColor3 = healthColor(target.S.Health, panel.Bar.Value)
+		end
+		if panel.First ~= target.First then
+			panel.First = target.First
+			panel.Gradient.Color = ColorSequence.new(target.First, target.Second)
+		end
+	end
+end
+
+local function stepCrosshair(dt)
+	View.hitKick = ease(View.hitKick or 0, 0, 9, dt)
+	local cross, settings = hud.Crosshair, Config.Crosshair
+	if not cross then
+		return
+	end
+	put(cross.State, cross.Root, "Visible", Config.Enabled)
+	local center = settings.Follow == "Center"
+	local x, y = round(center and View.midX or View.cursorX), round(center and View.midY or View.cursorY)
+	if cross.X ~= x or cross.Y ~= y then
+		cross.X, cross.Y = x, y
+		cross.Root.Position = UDim2.fromOffset(x, y)
+	end
+	if settings.Spin ~= 0 then
+		put(cross.State, cross.Root, "Rotation", round(settings.Rotation + clock * settings.Spin) % 360)
+	end
+	local gap = settings.Gap + (settings.HitKick and 7 * View.hitKick or 0) + (settings.PulseGap and 2 + 2 * sin(clock * 4) or 0)
+	gap = round(gap * 2) / 2
+	if cross.Gap ~= gap then
+		cross.Gap = gap
+		local reach = gap + settings.Length / 2
+		for _, arm in ipairs(cross.Arms) do
+			arm[1].Position = UDim2.fromOffset(arm[2] * reach, arm[3] * reach)
+		end
+	end
+	local color = target and settings.TargetColor or settings.Color
+	if cross.Color ~= color then
+		cross.Color = color
+		for _, piece in ipairs(cross.Pieces) do
+			piece.BackgroundColor3 = color
+		end
 	end
 end
 
@@ -2244,16 +2815,421 @@ local function stepThrow()
 		local line = throw.Lines[index]
 		if a and b then
 			if not line then
-				line = newLine(layers.Lines, 2, rgb(255, 178, 125))
+				line = newLine(layers.Lines, Config.Trajectory.Thickness, Config.Trajectory.Color)
 				throw.Lines[index] = line
 			end
 			local ax, ay, ad = toLocal(View, a[1], a[2], a[3])
 			local bx, by, bd = toLocal(View, b[1], b[2], b[3])
 			moveLineLocal(line, ax, ay, ad, bx, by, bd)
 			-- dashes crawl along the path
-			put(line, line.Frame, "BackgroundTransparency", (index + floor(clock * 12)) % 3 == 0 and 0.75 or 0.1)
+			put(line, line.Frame, "BackgroundTransparency", Config.Trajectory.Dashed and (index + floor(clock * 12)) % 3 == 0 and 0.75 or 0.1)
 		else
 			hideLine(line)
+		end
+	end
+end
+
+----------------------------------------------------------- sky, shader, dummies
+
+local World = {}
+
+do
+	local Lighting = game:GetService("Lighting")
+	local FACES = { "Bk", "Dn", "Ft", "Lf", "Rt", "Up" }
+	local FACE_SETTINGS = { "Back", "Down", "Front", "Left", "Right", "Up" }
+	-- Public Roblox images in FACES order; every one was viewed and loading on 2026-12-28
+	local Skies = {
+		Nebula = { 159454299, 159454296, 159454293, 159454286, 159454300, 159454288 },
+		Night = { 12064107, 12064152, 12064121, 12063984, 12064115, 12064131 },
+		Pink = { 271042516, 271077243, 271042556, 271042310, 271042467, 271077958 },
+		Morning = { 1417494030, 1417494146, 1417494253, 1417494402, 1417494499, 1417494643 },
+		Sunset = { 626460377, 626460216, 626460513, 626473032, 626458639, 626460625 },
+		Elegant = { 153767241, 153767216, 153767266, 153767200, 153767231, 153767288 },
+		Neptune = { 218955819, 218953419, 218954524, 218958493, 218957134, 218950090 },
+		Redshift = { 401664839, 401664862, 401664960, 401664881, 401664901, 401664936 },
+		Aesthetic = { 1045964490, 1045964368, 1045964655, 1045964655, 1045964655, 1045962969 },
+		Clouds = { 570557514, 570557775, 570557559, 570557620, 570557672, 570557727 },
+		Twilight = { 264908339, 264907909, 264909420, 264909758, 264908886, 264907379 },
+		Space = { 149397692, 149397686, 149397697, 149397684, 149397688, 149397702 },
+	}
+	-- Each preset is these changes on top of a neutral picture
+	local NEUTRAL = {
+		Brightness = 0, Contrast = 0, Saturation = 0, TintColor = WHITE, Exposure = 0, Bloom = false, BloomIntensity = 0.5, BloomSize = 24, BloomThreshold = 1.2,
+		SunRays = false, SunRaysIntensity = 0.1, DepthOfField = false, FocusDistance = 60, FarBlur = 0.3, Atmosphere = false, Density = 0.3, Haze = 1,
+		HazeColor = grey(200), Vignette = false, VignetteStrength = 0.55, LockTime = false, Time = 14, FullBright = false, Shadows = true, HideGameEffects = false,
+	}
+	local Shaders = {
+		Noir = { Contrast = 0.25, Saturation = -1, Bloom = true, Vignette = true },
+		Cinematic = { Contrast = 0.18, Saturation = -0.12, TintColor = rgb(255, 240, 222), Bloom = true, BloomIntensity = 0.35, SunRays = true, Vignette = true, VignetteStrength = 0.65 },
+		Neon = { Contrast = 0.3, Saturation = 0.45, TintColor = rgb(225, 215, 255), Bloom = true, BloomIntensity = 1.1, BloomSize = 36, BloomThreshold = 0.9, LockTime = true, Time = 0, Vignette = true },
+		Vibrant = { Brightness = 0.03, Contrast = 0.12, Saturation = 0.35, SunRays = true },
+		Dream = { Brightness = 0.06, Contrast = -0.05, Saturation = 0.15, TintColor = rgb(255, 230, 245), Bloom = true, BloomIntensity = 0.9, BloomSize = 48, BloomThreshold = 0.85, Atmosphere = true, HazeColor = rgb(255, 215, 235) },
+		Frost = { Brightness = 0.04, Contrast = 0.15, Saturation = -0.35, TintColor = rgb(215, 235, 255), Bloom = true, BloomIntensity = 0.4, Atmosphere = true, Density = 0.38, Haze = 2, HazeColor = rgb(215, 230, 245) },
+		Retro = { Contrast = -0.08, Saturation = -0.3, TintColor = rgb(255, 225, 180), Vignette = true, VignetteStrength = 0.7 },
+		Midnight = { Contrast = 0.2, Saturation = -0.25, TintColor = rgb(190, 205, 255), Bloom = true, LockTime = true, Time = 0, Vignette = true, VignetteStrength = 0.7 },
+		Blood = { Contrast = 0.3, Saturation = -0.4, TintColor = rgb(255, 170, 170), Bloom = true, Vignette = true, VignetteStrength = 0.75 },
+		-- the only one that raises fps: no shadows, no effects from the game
+		Speed = { FullBright = true, Shadows = false, HideGameEffects = true },
+	}
+
+	local made, saved, aside, muted = {}, {}, {}, {}
+	local nextCheck, punching = 0, false
+
+	local function own(class, wanted)
+		if wanted and not made[class] then
+			made[class] = new(class, { Name = "rev.hook" }, Lighting)
+		elseif not wanted and made[class] then
+			made[class]:Destroy()
+			made[class] = nil
+		end
+		return made[class]
+	end
+
+	-- Remembers the game's value the first time; nil puts it back
+	local function light(key, value)
+		if value ~= nil then
+			if saved[key] == nil then
+				saved[key] = Lighting[key]
+			end
+			if Lighting[key] ~= value then
+				Lighting[key] = value
+			end
+		elseif saved[key] ~= nil then
+			Lighting[key] = saved[key]
+			saved[key] = nil
+		end
+	end
+
+	-- Takes the game's own sky or atmosphere out while ours is in use
+	local function replaceGame(class, replace)
+		if replace then
+			for _, object in ipairs(Lighting:GetChildren()) do
+				if object:IsA(class) and object ~= made[class] then
+					aside[object] = class
+					object.Parent = nil
+				end
+			end
+		else
+			for object, kind in pairs(aside) do
+				if kind == class then
+					aside[object] = nil
+					-- fails only if the game destroyed it meanwhile
+					pcall(function()
+						object.Parent = Lighting
+					end)
+				end
+			end
+		end
+	end
+
+	local function muteGameEffects(mute)
+		if mute then
+			for _, object in ipairs(Lighting:GetChildren()) do
+				if object:IsA("PostEffect") and object.Name ~= "rev.hook" and object.Enabled then
+					muted[object] = true
+					object.Enabled = false
+				end
+			end
+		else
+			for object in pairs(muted) do
+				object.Enabled = true
+			end
+			muted = {}
+		end
+	end
+
+	local function assetUrl(id)
+		id = tostring(id)
+		return string.find(id, "^%d+$") and "rbxassetid://" .. id or id
+	end
+
+	local function applySky()
+		local settings = Config.Sky
+		local sky = own("Sky", settings.Enabled)
+		replaceGame("Sky", settings.Enabled)
+		if not sky then
+			return
+		end
+		local images = Skies[settings.Preset]
+		for index, face in ipairs(FACES) do
+			local id = images and images[index]
+			if not id then
+				id = settings[FACE_SETTINGS[index]] ~= "" and settings[FACE_SETTINGS[index]] or settings.AllFaces
+			end
+			if id ~= "" then
+				sky["Skybox" .. face] = assetUrl(id)
+			end
+		end
+		sky.StarCount = settings.Stars
+		sky.CelestialBodiesShown = settings.SunAndMoon
+		sky.SkyboxOrientation = Vector3.new(0, settings.Rotation, 0)
+	end
+
+	local function applyLight()
+		local settings = Config.Shader
+		local on = settings.Enabled
+		light("ExposureCompensation", on and settings.Exposure ~= 0 and settings.Exposure or nil)
+		light("ClockTime", on and settings.LockTime and settings.Time or nil)
+		if on and not settings.Shadows then
+			light("GlobalShadows", false)
+		else
+			light("GlobalShadows", nil)
+		end
+		local bright = on and settings.FullBright
+		light("Ambient", bright and grey(178) or nil)
+		light("OutdoorAmbient", bright and grey(178) or nil)
+	end
+
+	local function applyShader()
+		local settings = Config.Shader
+		local on = settings.Enabled
+		local color = own("ColorCorrectionEffect", on)
+		if color then
+			color.Brightness, color.Contrast, color.Saturation = settings.Brightness, settings.Contrast, settings.Saturation
+			color.TintColor = settings.TintColor or WHITE
+		end
+		local bloom = own("BloomEffect", on and settings.Bloom)
+		if bloom then
+			bloom.Intensity, bloom.Size, bloom.Threshold = settings.BloomIntensity, settings.BloomSize, settings.BloomThreshold
+		end
+		local rays = own("SunRaysEffect", on and settings.SunRays)
+		if rays then
+			rays.Intensity = settings.SunRaysIntensity
+		end
+		local focus = own("DepthOfFieldEffect", on and settings.DepthOfField)
+		if focus then
+			focus.FarIntensity, focus.NearIntensity, focus.FocusDistance, focus.InFocusRadius = settings.FarBlur, 0, settings.FocusDistance, 40
+		end
+		local air = own("Atmosphere", on and settings.Atmosphere)
+		replaceGame("Atmosphere", on and settings.Atmosphere)
+		if air then
+			air.Density, air.Haze, air.Color = settings.Density, settings.Haze, settings.HazeColor or WHITE
+		end
+		muteGameEffects(on and settings.HideGameEffects)
+		applyLight()
+
+		layers.Screen:ClearAllChildren()
+		if on and settings.Vignette then
+			local fade = NumberSequence.new(1 - settings.VignetteStrength, 1)
+			for _, side in ipairs({ { 0, 0, 1, 0.3, 90 }, { 0, 0.7, 1, 0.3, 270 }, { 0, 0, 0.22, 1, 0 }, { 0.78, 0, 0.22, 1, 180 } }) do
+				local edge = new("Frame", {
+					Position = UDim2.fromScale(side[1], side[2]), Size = UDim2.fromScale(side[3], side[4]), BackgroundColor3 = grey(0),
+				}, layers.Screen)
+				new("UIGradient", { Rotation = side[5], Transparency = fade }, edge)
+			end
+		end
+	end
+
+	function World.Apply()
+		applySky()
+		applyShader()
+	end
+
+	function World.ShaderPreset(name)
+		merge(Config.Shader, copy(NEUTRAL))
+		merge(Config.Shader, copy(Shaders[name]))
+	end
+
+	function World.SkyImage(name)
+		return Skies[name] and assetUrl(Skies[name][3])
+	end
+
+	-- ids: one image for every face, or six in the order Back, Down, Front, Left, Right, Up
+	function ESP:AddSky(name, ids)
+		if not Skies[name] then
+			table.insert(Options["Sky.Preset"], name)
+		end
+		Skies[name] = type(ids) == "table" and ids or { ids, ids, ids, ids, ids, ids }
+	end
+
+	function World.Restore()
+		for class in pairs(copy(made)) do
+			own(class, false)
+		end
+		replaceGame("Sky", false)
+		replaceGame("Atmosphere", false)
+		muteGameEffects(false)
+		for key in pairs(copy(saved)) do
+			light(key, nil)
+		end
+	end
+
+	---------------------------------------------------------------- test dummies
+
+	local dummies, demo, nextDemo, grenade = {}, false, 0, false
+	-- { name, size, joint on the body, centre below the joint, swing }
+	local LIMBS = {
+		{ "HumanoidRootPart", { 2, 2, 1 }, { 0, 0, 0 }, 0, 0 },
+		{ "Torso", { 2, 2, 1 }, { 0, 0, 0 }, 0, 0 },
+		{ "Head", { 1.2, 1.2, 1.2 }, { 0, 1.6, 0 }, 0, 0 },
+		{ "Left Arm", { 1, 2, 1 }, { -1.5, 0.75, 0 }, -0.75, 1 },
+		{ "Right Arm", { 1, 2, 1 }, { 1.5, 0.75, 0 }, -0.75, -1 },
+		{ "Left Leg", { 1, 2, 1 }, { -0.5, -1, 0 }, -1, -1 },
+		{ "Right Leg", { 1, 2, 1 }, { 0.5, -1, 0 }, -1, 1 },
+	}
+
+	local function poseDummy(dummy)
+		local t = dummy.Moving and clock - dummy.Born or 0
+		local body = dummy.Base * CFrame.new(sin(t * 0.9) * 5, 0, 0)
+		local swing = sin(t * 6) * 0.6
+		for index, limb in ipairs(LIMBS) do
+			local joint = limb[3]
+			dummy.Frames[index] = body * CFrame.new(joint[1], joint[2], joint[3]) * CFrame.Angles(swing * limb[5], 0, 0) * CFrame.new(0, limb[4], 0)
+		end
+		Workspace:BulkMoveTo(dummy.Parts, dummy.Frames, Enum.BulkMoveMode.FireCFrameChanged)
+	end
+
+	local function buildDummy(base, moving)
+		local dummy = { Base = base, Moving = moving, Born = clock, Parts = {}, Frames = {}, Shield = 50, Rounds = 30 }
+		local model = new("Model", { Name = "Dummy" }, nil)
+		for index, limb in ipairs(LIMBS) do
+			local size = limb[2]
+			dummy.Parts[index] = new("Part", {
+				Name = limb[1], Size = Vector3.new(size[1], size[2], size[3]), Color = grey(index == 3 and 205 or 130 + index % 2 * 25),
+				Material = Enum.Material.SmoothPlastic, Transparency = index == 1 and 1 or 0,
+				Anchored = true, CanCollide = false, CanTouch = false, TopSurface = Enum.SurfaceType.Smooth, BottomSurface = Enum.SurfaceType.Smooth,
+			}, model)
+		end
+		new("Decal", { Name = "face", Texture = "rbxasset://textures/face.png", Face = Enum.NormalId.Front }, dummy.Parts[3])
+		new("Tool", { Name = "Rifle" }, model)
+		-- no state machine: anchored loose parts would otherwise count as dead
+		new("Humanoid", { EvaluateStateMachine = false, RequiresNeck = false, MaxHealth = 100, Health = 100 }, model)
+		dummy.Model = model
+		poseDummy(dummy)
+		model.Parent = worldFolder
+		addEntity(model, {
+			Name = "Dummy",
+			Group = "Enemy",
+			Shield = function()
+				return dummy.Shield, 50
+			end,
+			Ammo = function()
+				return dummy.Rounds, 30
+			end,
+		})
+		table.insert(dummies, dummy)
+		return dummy
+	end
+
+	-- Local-only stand-in, placed on the ground in front of the camera
+	function ESP:SpawnDummy(moving)
+		assert(started, "call ESP:Start() first")
+		local camera = Workspace.CurrentCamera.CFrame
+		local lookVector = camera.LookVector
+		local flat = Vector3.new(lookVector.X, 0, lookVector.Z)
+		if flat.Magnitude < 0.1 then
+			flat = Vector3.new(0, 0, -1)
+		end
+		local spot = camera.Position + flat * ((16 + #dummies * 5) / flat.Magnitude)
+		local ground = Workspace:Raycast(spot + Vector3.new(0, 4, 0), Vector3.new(0, -60, 0), visibilityParams)
+		local y = ground and ground.Position.Y + 3 or camera.Position.Y - 2
+		local position = Vector3.new(spot.X, y, spot.Z)
+		buildDummy(CFrame.lookAt(position, Vector3.new(camera.Position.X, y, camera.Position.Z)), moving ~= false)
+	end
+
+	function ESP:ClearDummies()
+		demo = false
+		for _, dummy in ipairs(dummies) do
+			removeEntity(dummy.Model)
+			dummy.Model:Destroy()
+		end
+		dummies = {}
+		for part in pairs(hiddenParts) do
+			if not part.Parent then
+				hiddenParts[part] = nil
+			end
+		end
+	end
+
+	-- kind: "Body", "Headshot", "Shield" or "Eliminate". Spawns a dummy if there is none.
+	function ESP:Test(kind)
+		if not dummies[1] then
+			self:SpawnDummy()
+		end
+		local dummy = dummies[1]
+		local entity = entities[dummy.Model]
+		if dummy.Respawn or not entity then
+			return
+		end
+		local humanoid = entity.Humanoid
+		local from = Vector3.new(View.px, View.py, View.pz) + Vector3.new(View.rx, View.ry, View.rz) * 1.5 - Vector3.new(0, 1.5, 0)
+		dummy.Rounds = dummy.Rounds > 2 and dummy.Rounds - 2 or 30
+		if kind == "Shield" then
+			local amount = 25
+			dummy.Shield = dummy.Shield > 0 and dummy.Shield - amount or 50
+			if dummy.Shield < 50 then
+				self:Hit(dummy.Model, { Damage = amount, Kind = "Shield", From = from })
+			end
+			return
+		end
+		local amount = kind == "Eliminate" and humanoid.Health or kind == "Headshot" and 43 or 18
+		self:Hit(dummy.Model, { Damage = amount, Kind = kind == "Headshot" and "Headshot" or "Body", From = from })
+		humanoid.Health = max(0, humanoid.Health - amount)
+		if humanoid.Health <= 0 then
+			eliminate(entity)
+			dummy.Respawn = clock + 2.6
+		end
+	end
+
+	-- Plays random hits on a dummy until turned off
+	function ESP:Demo(on)
+		demo = on
+		nextDemo = clock
+	end
+
+	function ESP:TestGrenade(on)
+		grenade = on
+		self:SetTrajectory(on and function()
+			local direction = Vector3.new(View.lx, View.ly, View.lz)
+			return Vector3.new(View.px, View.py - 1, View.pz) + direction * 3, direction * 70 + Vector3.new(0, 35, 0)
+		end or nil)
+	end
+
+	function World.TestState()
+		return demo, grenade, #dummies
+	end
+
+	function World.Step(dt)
+		for index = #dummies, 1, -1 do
+			local dummy = dummies[index]
+			if dummy.Respawn and clock >= dummy.Respawn then
+				table.remove(dummies, index)
+				removeEntity(dummy.Model)
+				for _, object in ipairs(dummy.Model:GetDescendants()) do
+					hiddenParts[object] = nil
+				end
+				dummy.Model:Destroy()
+				buildDummy(dummy.Base, dummy.Moving)
+			elseif dummy.Moving and not dummy.Respawn then
+				poseDummy(dummy)
+			end
+		end
+		if demo and clock >= nextDemo then
+			nextDemo = clock + 0.7
+			local roll = math.random()
+			ESP:Test(roll < 0.45 and "Body" or roll < 0.75 and "Headshot" or "Shield")
+		end
+
+		local sky = made.Sky
+		if sky and Config.Sky.Spin ~= 0 then
+			local angle = floor((Config.Sky.Rotation + clock * Config.Sky.Spin) * 10) / 10 % 360
+			if World.SkyAngle ~= angle then
+				World.SkyAngle = angle
+				sky.SkyboxOrientation = Vector3.new(0, angle, 0)
+			end
+		end
+		local color = made.ColorCorrectionEffect
+		View.punch = ease(View.punch or 0, 0, 6, dt)
+		if color and Config.Shader.KillPunch and (View.punch > 0 or punching) then
+			punching = View.punch > 0
+			color.Contrast = Config.Shader.Contrast + 0.5 * View.punch
+			color.Brightness = Config.Shader.Brightness + 0.12 * View.punch
+		end
+		if clock >= nextCheck then -- a day and night cycle would undo a locked time
+			nextCheck = clock + 0.5
+			if Config.Shader.Enabled then
+				applyLight()
+			end
 		end
 	end
 end
@@ -2267,17 +3243,56 @@ local function readCamera()
 	View.width, View.height = size.X, size.Y
 	View.midX, View.midY = size.X / 2, size.Y / 2
 	View.focal = size.Y / 2 / tan(rad(camera.FieldOfView) / 2)
+	-- side planes of the view, for skipping targets that cannot be on screen
+	View.tanX, View.tanY = View.midX / View.focal, View.midY / View.focal
+	View.padX, View.padY = sqrt(1 + View.tanX ^ 2), sqrt(1 + View.tanY ^ 2)
+end
+
+local pending = {} -- Views and Fov, set by ESP:Set and handled once per frame
+local rebuild
+
+local adjustQuality
+do
+local fpsTime, fpsFrames = 0, 0
+
+function adjustQuality(dt)
+	fpsTime, fpsFrames = fpsTime + dt, fpsFrames + 1
+	if fpsTime < 1 then
+		return
+	end
+	View.fps = fpsFrames / fpsTime
+	local ratio = View.fps / Config.Performance.TargetFPS
+	fpsTime, fpsFrames = 0, 0
+	if not Config.Performance.AutoQuality then
+		View.quality = 1
+	elseif ratio < 0.85 then -- drop fast, recover slowly, so it does not flip back and forth
+		View.quality = max(0.3, View.quality - 0.2)
+	elseif ratio > 0.95 then
+		View.quality = min(1, View.quality + 0.05)
+	end
+end
 end
 
 local function step(dt)
+	adjustQuality(dt)
+	dt = dt * Config.AnimationSpeed
 	clock = clock + dt
-	raysLeft = 8
+	raysLeft = Config.RaysPerFrame
 	readCamera()
-	local x, y = View.midX, View.midY
-	if Config.FOV.Follow == "Cursor" or Config.Tracer.Origin == "Cursor" then
-		local cursor = UserInputService:GetMouseLocation()
-		x, y = cursor.X, cursor.Y
+	if pending.Views then
+		rebuild()
+	elseif pending.Fov then
+		buildFov()
 	end
+	if pending.World or pending.Views then
+		World.Apply()
+	end
+	pending.Views, pending.Fov, pending.World = nil, nil, nil
+	World.Step(dt)
+	World.StepMenu(View.fps or 0)
+	local cursor = UserInputService:GetMouseLocation()
+	local x, y = cursor.X, cursor.Y
+	View.cursorX, View.cursorY = x, y
 	local fovX, fovY = x, y
 	if Config.FOV.Follow == "Center" then
 		fovX, fovY = View.midX, View.midY
@@ -2292,7 +3307,9 @@ local function step(dt)
 	stepChams()
 	stepEffects(dt)
 	stepRadar()
-	stepWatermark(dt)
+	stepWatermark(dt / Config.AnimationSpeed)
+	stepPanel(dt)
+	stepCrosshair(dt)
 	stepThrow()
 	log.Step(dt)
 	feed.Step(dt)
@@ -2307,24 +3324,13 @@ end
 
 local STEP_NAME = "EspStep"
 
-local function merge(into, from)
-	for key, value in pairs(from) do
-		-- colour lists are replaced whole; option groups are merged
-		if type(value) == "table" and type(into[key]) == "table" and #value == 0 then
-			merge(into[key], value)
-		else
-			into[key] = value
-		end
-	end
-end
-
 local function clearHud()
 	-- finish running effects first so nothing points at destroyed labels
 	for index = #effects, 1, -1 do
 		effects[index].Finish()
 		effects[index] = nil
 	end
-	for _, kind in ipairs({ "NumberMixed", "NumberCS2", "NumberFortnite", "Burst", "Marker", "BeamLines" }) do
+	for _, kind in ipairs({ "Number", "Burst", "Marker", "BeamLines" }) do
 		pools[kind] = nil
 	end
 	for _, layer in pairs(layers) do
@@ -2335,17 +3341,19 @@ local function clearHud()
 		entity.VisibleStep = nil
 	end
 	viewPool, viewCount = {}, 0
-	viewVersion = viewVersion + 1
-	radar, watermark, fov, banner = nil, nil, nil, nil
+	hud, fov, banner = {}, nil, nil
 	if throw then
 		throw.Lines, throw.Points = {}, nil
 	end
 end
 
-local function rebuild()
-	look = Looks[Config.Look]
-	assert(look, "unknown Look: " .. tostring(Config.Look))
+function rebuild()
+	resolved = {}
 	clearHud()
+	for _, entity in ipairs(entityList) do
+		entity.S = nil
+		assignGroup(entity)
+	end
 	buildHud()
 	buildFov()
 end
@@ -2356,17 +3364,25 @@ end
 
 function ESP:Start(options)
 	assert(not started, "ESP is already running")
-	merge(Config, options or {})
+	options = options or {}
+	if options.Look then -- the preset goes first so your own options win
+		self:Set("Look", options.Look)
+	end
+	for key, value in pairs(options) do
+		if key ~= "Look" then
+			self:Set(key, value)
+		end
+	end
 
 	gui = new("ScreenGui", {
-		Name = "ESP",
+		Name = "rev.hook esp",
 		IgnoreGuiInset = true,
 		ResetOnSpawn = false,
 		DisplayOrder = 1000,
 		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 	}, gethui and gethui() or LocalPlayer:WaitForChild("PlayerGui"))
 	shakeRoot = holder(gui, "Shake")
-	for _, name in ipairs({ "Fov", "Lines", "Boxes", "Hud", "Effects" }) do
+	for _, name in ipairs({ "Screen", "Fov", "Lines", "Boxes", "Hud", "Effects" }) do
 		layers[name] = holder(shakeRoot, name)
 	end
 	highlightFolder = new("Folder", { Name = "Chams" }, gui)
@@ -2378,6 +3394,7 @@ function ESP:Start(options)
 
 	started = true
 	rebuild()
+	World.Apply()
 
 	local preload = {}
 	for _, event in ipairs({ "Body", "Headshot", "ShieldHit", "ShieldBreak", "Elimination" }) do
@@ -2390,6 +3407,11 @@ function ESP:Start(options)
 	table.insert(connections, LocalPlayer.CharacterAdded:Connect(function(character)
 		visibilityParams.FilterDescendantsInstances = { character, worldFolder }
 	end))
+	table.insert(connections, UserInputService.InputBegan:Connect(function(input, typing)
+		if not typing and Config.Menu.Enabled and input.KeyCode.Name == Config.Menu.Key then
+			self:Menu()
+		end
+	end))
 	table.insert(connections, Players.PlayerAdded:Connect(trackPlayer))
 	table.insert(connections, Players.PlayerRemoving:Connect(untrackPlayer))
 	for _, player in ipairs(Players:GetPlayers()) do
@@ -2400,44 +3422,255 @@ function ESP:Start(options)
 	return self
 end
 
--- ESP:Set("Box.Style", "3D") or ESP:Set("FOV", { Radius = 200, Style = "Comet" })
-function ESP:Set(path, value)
-	local group, key = Config, nil
-	for name in string.gmatch(path, "[^%.]+") do
-		if key then
-			group = group[key]
+local function splitPath(path)
+	local keys = {}
+	for key in string.gmatch(path, "[^%.]+") do
+		table.insert(keys, key)
+	end
+	return keys
+end
+
+local function lookup(root, keys, first)
+	for index = first, #keys do
+		if typeof(root) ~= "table" then
+			return nil
 		end
-		assert(type(group) == "table" and group[name] ~= nil, "unknown setting: " .. path)
-		key = name
+		root = root[keys[index]]
 	end
-	if type(value) == "table" and #value == 0 then
-		merge(group[key], value)
+	return root
+end
+
+local function isGroupOfSettings(value)
+	return typeof(value) == "table" and #value == 0
+end
+
+local function checkValue(path, key, before, value)
+	local choices = Options[path]
+	if choices then
+		assert(table.find(choices, value), path .. " must be one of: " .. table.concat(choices, ", "))
+	elseif string.find(key, "Color$") then
+		assert(value == false or typeof(value) == "Color3", path .. " must be a Color3, or false to follow the target colour")
 	else
-		group[key] = value
+		assert(typeof(value) == typeof(before), path .. " must be a " .. typeof(before))
 	end
-	if not started then
+end
+
+-- ESP:Set("Box.Style", "3D"), ESP:Set("FOV", { Radius = 200, Style = "Comet" })
+-- or, for one group only, ESP:Set("Groups.Friendly.Box.Style", "Full")
+function ESP:Set(path, value)
+	local keys = splitPath(path)
+	local grouped = keys[1] == "Groups"
+	if isGroupOfSettings(value) then
+		if grouped and #keys == 2 then
+			Config.Groups[keys[2]] = Config.Groups[keys[2]] or { Enabled = true }
+		end
+		if value.Preset ~= nil then -- first, so values given alongside it win
+			self:Set(path .. ".Preset", value.Preset)
+		end
+		for key, item in pairs(value) do
+			if key ~= "Preset" then
+				self:Set(path .. "." .. key, item)
+			end
+		end
 		return
 	end
-	local section = string.match(path, "^[^%.]+")
+
+	local first = grouped and 3 or 1 -- where the plain setting path starts
+	local key = keys[#keys]
+	local plain = table.concat(keys, ".", first)
+	local before = lookup(Config, keys, first)
+	assert(#keys >= first and before ~= nil, "unknown setting: " .. path)
+	assert(not isGroupOfSettings(before), path .. " needs a table of settings")
+	checkValue(plain, key, before, value)
+
+	local container = Config
+	if grouped then
+		container = Config.Groups[keys[2]]
+		assert(container, "unknown group: " .. keys[2])
+		assert(keys[3] == "Enabled" or table.find(TARGET_SECTIONS, keys[3]), keys[3] .. " cannot differ between groups")
+	end
+	for index = first, #keys - 1 do
+		container[keys[index]] = container[keys[index]] or {}
+		container = container[keys[index]]
+	end
+	container[key] = copy(value)
+	if path == "Look" then
+		merge(Config, copy(Looks[value]))
+	elseif path == "Shader.Preset" then
+		World.ShaderPreset(value)
+	end
+
+	local section = keys[1]
 	if section == "FOV" then
-		if key ~= "Radius" and key ~= "Spin" then
-			buildFov()
-		end
-	elseif section == "Colors" then
-		for _, entity in ipairs(entityList) do
-			entity.VisibleStep = nil
-		end
-	elseif type(Config[section]) == "table" and section ~= "Sounds" and section ~= "Elimination" or section == "Look" then
-		rebuild()
+		pending.Fov = true
+	elseif section == "Sky" or section == "Shader" then
+		pending.World = true
+	elseif section ~= "Performance" and section ~= "Sounds" and section ~= "Menu" and section ~= "Enabled" then
+		pending.Views = true
 	end
 end
 
 function ESP:Get(path)
-	local value = Config
-	for name in string.gmatch(path, "[^%.]+") do
-		value = value[name]
+	local keys = splitPath(path)
+	local value = lookup(Config, keys, 1)
+	if value == nil and keys[1] == "Groups" then
+		value = lookup(Config, keys, 3) -- not overridden: the group uses the shared value
 	end
 	return value
+end
+
+function ESP:Options(path)
+	return Options[path]
+end
+
+function ESP:Theme(name)
+	local theme = assert(Themes[name], "unknown theme: " .. tostring(name))
+	self:Set("Colors", { Visible = theme[1], Hidden = theme[2] })
+	self:Set("FOV.Colors", theme[3])
+	self:Set("Menu.Accent", theme[1][1])
+end
+
+function ESP:AddTheme(name, visible, hidden, ring)
+	Themes[name] = { visible, hidden, ring }
+end
+
+function ESP:Themes()
+	local names = {}
+	for name in pairs(Themes) do
+		table.insert(names, name)
+	end
+	table.sort(names)
+	return names
+end
+
+local Defaults = copy(Config)
+
+function ESP:Reset()
+	for key, value in pairs(Defaults) do
+		Config[key] = copy(value)
+	end
+	pending.Views = true
+end
+
+do -- saving and loading
+-- Calls visit(path, value) for every single setting
+local function eachSetting(settings, prefix, visit)
+	for key, value in pairs(settings) do
+		if isGroupOfSettings(value) then
+			eachSetting(value, prefix .. key .. ".", visit)
+		else
+			visit(prefix .. key, value)
+		end
+	end
+end
+
+local function encode(value)
+	if typeof(value) == "Color3" then
+		return Pure.hex(value)
+	elseif typeof(value) == "table" then
+		local list = {}
+		for index, item in ipairs(value) do
+			list[index] = encode(item)
+		end
+		return list
+	end
+	return value
+end
+
+local function decode(value)
+	if typeof(value) == "table" then
+		local list = {}
+		for index, item in ipairs(value) do
+			list[index] = decode(item)
+		end
+		return list
+	end
+	local red, green, blue = string.match(tostring(value), "^#(%x%x)(%x%x)(%x%x)$")
+	return red and rgb(tonumber(red, 16), tonumber(green, 16), tonumber(blue, 16)) or value
+end
+
+-- All settings as one line of JSON
+function ESP:Export()
+	local flat = {}
+	eachSetting(Config, "", function(path, value)
+		flat[path] = encode(value)
+	end)
+	return HttpService:JSONEncode(flat)
+end
+
+-- Returns how many settings were skipped because this version does not accept them
+function ESP:Import(json)
+	local skipped = 0
+	for path, value in pairs(HttpService:JSONDecode(json)) do
+		if path == "Look" then
+			Config.Look = Looks[value] and value or Config.Look -- its preset is already in the saved values
+		elseif path == "Shader.Preset" then
+			Config.Shader.Preset = table.find(Options[path], value) and value or Config.Shader.Preset
+		else
+			local keys = splitPath(path)
+			if keys[1] == "Groups" and keys[2] then
+				Config.Groups[keys[2]] = Config.Groups[keys[2]] or { Enabled = true }
+			end
+			if not pcall(self.Set, self, path, decode(value)) then
+				skipped = skipped + 1
+			end
+		end
+	end
+	pending.Views = true
+	return skipped
+end
+
+local FOLDER = "rev.hook"
+
+function ESP:Save(name)
+	if not isfolder(FOLDER) then
+		makefolder(FOLDER)
+	end
+	writefile(FOLDER .. "/" .. name .. ".json", self:Export())
+end
+
+-- Returns false when there is no such save
+function ESP:Load(name)
+	local path = FOLDER .. "/" .. name .. ".json"
+	if not isfile(path) then
+		return false
+	end
+	self:Import(readfile(path))
+	return true
+end
+end
+
+-- Creates or extends a group: ESP:Group("Boss", { Box = { Style = "3D" } })
+function ESP:Group(name, settings)
+	self:Set("Groups." .. name, settings or {})
+end
+
+local function changeOptions(subject, key, value)
+	local isPlayer = typeof(subject) == "Instance" and subject:IsA("Player")
+	local entity = resolve(subject)
+	local options = isPlayer and playerOptions[subject] or entity and entity.Options
+	assert(options, "that player or model is not being tracked")
+	options[key] = value
+	if entity then
+		entity.S = nil
+		assignGroup(entity)
+	end
+end
+
+-- Puts one player or model in a group; nil returns it to its normal one
+function ESP:SetGroup(subject, name)
+	assert(name == nil or Config.Groups[name], "unknown group: " .. tostring(name))
+	changeOptions(subject, "Group", name)
+end
+
+-- Settings for one player or model only; nil removes them
+function ESP:Override(subject, settings)
+	changeOptions(subject, "Overrides", settings)
+end
+
+-- keep(entity) returns false to hide a target; nil removes the filter
+function ESP:Filter(keep)
+	filter = keep
 end
 
 -- Tracks an NPC, dummy or item. Players are tracked automatically.
@@ -2504,20 +3737,22 @@ function ESP:SetTrajectory(source)
 		throw = nil
 	end
 	if source then
-		local ring = takePart("Cylinder", Vector3.new(0.1, 7, 7), rgb(255, 157, 92), Enum.Material.Neon, 0.6)
+		local ring = takePart("Cylinder", Vector3.new(0.1, 7, 7), grey(200), Enum.Material.Neon, 0.6)
 		ring.CFrame = AWAY
 		throw = { Source = source, Lines = {}, Ring = ring, Next = 0 }
 	end
 end
 
 function ESP:Stats()
-	return { Targets = #entityList, Views = viewCount, Effects = #effects }
+	return { Targets = #entityList, Views = viewCount, Effects = #effects, Quality = View.quality }
 end
 
 function ESP:Unload()
 	if not started then
 		return
 	end
+	self:TestGrenade(false)
+	self:ClearDummies()
 	started = false
 	RunService:UnbindFromRenderStep(STEP_NAME)
 	for _, connection in ipairs(connections) do
@@ -2526,6 +3761,8 @@ function ESP:Unload()
 	for _, connection in pairs(playerConnections) do
 		connection:Disconnect()
 	end
+	self:Menu(false)
+	World.Restore()
 	for index = #entityList, 1, -1 do
 		removeEntity(entityList[index].Model)
 	end
@@ -2536,19 +3773,567 @@ function ESP:Unload()
 	soundFolder:Destroy()
 	worldFolder:Destroy()
 	connections, playerConnections, hiddenParts = {}, {}, {}
-	effects, pools, sounds, layers, viewPool = {}, {}, {}, {}, {}
+	effects, pools, sounds, layers, viewPool, hud, resolved = {}, {}, {}, {}, {}, {}, {}
 	throw, target, manualTarget = nil, nil, nil
+end
+
+-------------------------------------------------------------------------- menu
+
+do
+	local TweenService = game:GetService("TweenService")
+	local TABS = {
+		{ "Test" },
+		{ "Style" },
+		{ "Players", "Box", "Chams", "Skeleton", "Health", "Shield", "Ammo", "Name", "Info", "Flags", "Arrows", "Tracer", "LookLine", "Colors", "Text" },
+		{ "Aim", "FOV", "Crosshair", "Lock", "TargetPanel" },
+		{ "Hits", "Damage", "HitMarker", "Beam", "Ghost", "Elimination", "Trajectory", "Sounds" },
+		{ "World", "Sky", "Shader" },
+		{ "Screen", "Radar", "Watermark", "Log", "Feed" },
+		{ "System", "General", "Performance", "Menu" },
+	}
+	-- { lowest, highest, step }, by path or by setting name; the rest come from the default
+	local RANGES = {
+		Thickness = { 1, 12, 1 }, Segments = { 0, 20, 1 }, Rounding = { 0, 40, 1 }, GradientSpin = { -360, 360, 5 }, GradientRotation = { 0, 360, 5 },
+		Spin = { -360, 360, 5 }, Rotation = { 0, 360, 5 }, Tilt = { -45, 45, 1 }, Pulse = { 0, 0.5, 0.05 }, PitchVariation = { 0, 0.5, 0.01 },
+		Pitch = { 0.3, 3, 0.05 }, Stroke = { 0, 8, 1 }, TextSize = { 8, 80, 1 }, HeadshotSize = { 8, 100, 1 }, MaxDistance = { 25, 5000, 25 }, DetailDistance = { 25, 1500, 25 },
+		CornerLength = { 0.05, 0.5, 0.01 }, Shake = { 0, 3, 0.1 }, AnimationSpeed = { 0.25, 3, 0.05 }, RefreshRate = { 2, 30, 1 }, RaysPerFrame = { 1, 30, 1 },
+		SegmentCount = { 4, 72, 1 }, Rows = { 1, 12, 1 }, Life = { 0.2, 10, 0.1 }, Radius = { 10, 800, 5 }, Size = { 10, 400, 2 },
+		["Lock.Size"] = { 0.5, 3, 0.05 }, ["Sky.Spin"] = { -20, 20, 0.5 }, ["Sky.Stars"] = { 0, 5000, 100 },
+		["Shader.Brightness"] = { -0.5, 0.5, 0.01 }, ["Shader.Contrast"] = { -0.5, 1, 0.01 }, ["Shader.Saturation"] = { -1, 1, 0.01 }, ["Shader.Exposure"] = { -2, 2, 0.05 },
+		["Shader.BloomIntensity"] = { 0, 3, 0.05 }, ["Shader.BloomSize"] = { 1, 56, 1 }, ["Shader.BloomThreshold"] = { 0, 4, 0.05 }, ["Shader.Haze"] = { 0, 10, 0.1 },
+		["Shader.Time"] = { 0, 24, 0.1 }, ["Shader.FocusDistance"] = { 5, 200, 5 }, ["Performance.TargetFPS"] = { 30, 240, 10 }, ["Performance.HalfRateDistance"] = { 0, 500, 10 },
+	}
+	local BACK, CARD, LINE, DIM = grey(14), grey(24), grey(42), grey(140)
+	local BOLD, PLAIN, LEFT = Enum.Font.GothamBold, Enum.Font.Gotham, Enum.TextXAlignment.Left
+	local menu, showPage
+
+	local function spaced(name) -- "TargetPanel" to "Target Panel"
+		return (string.gsub(name, "(%l)(%u)", "%1 %2"))
+	end
+
+	local function rangeFor(path, key, default)
+		local range = RANGES[path] or RANGES[key]
+		if range then
+			return range
+		elseif default >= 0 and default <= 1 then
+			return { 0, 1, 0.01 }
+		end
+		return { min(0, default * 4), max(10, abs(default) * 4), default % 1 == 0 and 1 or 0.05 }
+	end
+
+	local function rounded(object, radius)
+		new("UICorner", { CornerRadius = UDim.new(0, radius) }, object)
+		return object
+	end
+
+	local function button(parent, props, onClick)
+		local object = new("TextButton", { BackgroundColor3 = LINE, AutoButtonColor = true, Font = BOLD, TextSize = 12, TextColor3 = WHITE, Text = "" }, nil)
+		for key, value in pairs(props) do
+			object[key] = value
+		end
+		rounded(object, 6)
+		object.Parent = parent
+		if onClick then
+			object.MouseButton1Click:Connect(onClick)
+		end
+		return object
+	end
+
+	local function text(parent, props)
+		local object = new("TextLabel", { BackgroundTransparency = 1, Font = PLAIN, TextSize = 13, TextColor3 = WHITE, TextXAlignment = LEFT }, nil)
+		for key, value in pairs(props) do
+			object[key] = value
+		end
+		object.Parent = parent
+		return object
+	end
+
+	local function nextOrder()
+		menu.Order = menu.Order + 1
+		return menu.Order
+	end
+
+	local function row(title, height)
+		local frame = rounded(new("Frame", { BackgroundColor3 = CARD, Size = UDim2.new(1, -8, 0, height or 34), LayoutOrder = nextOrder() }, menu.Body), 6)
+		text(frame, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0.45, 0, 0, 34), Text = title })
+		return frame
+	end
+
+	local function heading(title)
+		text(menu.Body, { Size = UDim2.new(1, -8, 0, 24), Font = BOLD, TextSize = 11, TextColor3 = DIM, Text = string.upper(title), LayoutOrder = nextOrder() })
+	end
+
+	-- A block of equal tiles. items: { text, onClick, selected, image }
+	local function tiles(columns, height, items)
+		local rows = math.ceil(#items / columns)
+		local block = new("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, -8, 0, rows * (height + 6) + 2), LayoutOrder = nextOrder() }, menu.Body)
+		for index, item in ipairs(items) do
+			local x, y = (index - 1) % columns, floor((index - 1) / columns)
+			local tile = button(block, {
+				Position = UDim2.new(x / columns, 2, 0, y * (height + 6) + 2), Size = UDim2.new(1 / columns, -6, 0, height), BackgroundColor3 = CARD, Text = item[4] and "" or item[1],
+			}, item[2])
+			if item[4] then
+				rounded(new("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Image = item[4], ScaleType = Enum.ScaleType.Crop }, tile), 6)
+				local strip = text(tile, { Position = UDim2.new(0, 0, 1, -20), Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 0.35, BackgroundColor3 = BACK, Font = BOLD, TextSize = 11, Text = item[1], TextXAlignment = Enum.TextXAlignment.Center })
+				rounded(strip, 6)
+			end
+			if item[3] then
+				new("UIStroke", { Color = Config.Menu.Accent, Thickness = 2, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, tile)
+			end
+		end
+	end
+
+	local CONTROL = { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 5), Size = UDim2.new(0.5, 0, 0, 24) }
+	local function control(extra)
+		return merge(merge({}, CONTROL), extra or {})
+	end
+
+	local function slider(parent, props, range, value, onChange)
+		local track = button(parent, props)
+		track.AutoButtonColor = false
+		local fill = rounded(new("Frame", { BackgroundColor3 = Config.Menu.Accent, BackgroundTransparency = 0.6 }, track), 6)
+		local label = text(track, { Size = UDim2.fromScale(1, 1), Font = BOLD, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 2 })
+		local function show()
+			fill.Size = UDim2.fromScale(clamp01((value - range[1]) / (range[2] - range[1])), 1)
+			label.Text = range[3] >= 1 and tostring(round(value)) or string.format("%.2f", value)
+		end
+		show()
+		local function drag(x)
+			local fraction = clamp01((x - track.AbsolutePosition.X) / max(1, track.AbsoluteSize.X))
+			local picked = range[1] + floor(fraction * (range[2] - range[1]) / range[3] + 0.5) * range[3]
+			picked = min(range[2], floor(picked * 1000 + 0.5) / 1000)
+			if picked ~= value then
+				value = picked
+				show()
+				onChange(value)
+			end
+		end
+		track.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				menu.Drag = drag
+				drag(input.Position.X)
+			end
+		end)
+	end
+
+	local function switch(frame, on, onClick)
+		local pill = button(frame, control({ Size = UDim2.fromOffset(44, 22), Position = UDim2.new(1, -8, 0, 6), BackgroundColor3 = on and Config.Menu.Accent or LINE }), onClick)
+		pill:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(1, 0)
+		local knob = new("Frame", {
+			AnchorPoint = Vector2.new(on and 1 or 0, 0.5), Position = UDim2.new(on and 1 or 0, on and -3 or 3, 0.5, 0), Size = UDim2.fromOffset(16, 16), BackgroundColor3 = on and BACK or DIM,
+		}, pill)
+		new("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
+	end
+
+	local function colorRow(id, title, value, canFollow, onChange)
+		local open = menu.OpenColor == id
+		local frame = row(title, open and 122 or 34)
+		local swatch = button(frame, control({ BackgroundColor3 = value or LINE, Text = value and "" or "Follows target" }), function()
+			menu.OpenColor = not open and id or nil
+			showPage(true)
+		end)
+		if value then
+			new("UIStroke", { Color = grey(80), Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, swatch)
+		end
+		if not open then
+			return
+		end
+		local hue, saturation, brightness = (value or WHITE):ToHSV()
+		local parts = { hue, saturation, brightness }
+		for index, name in ipairs({ "Hue", "Saturation", "Brightness" }) do
+			local y = 6 + index * 28
+			text(frame, { Position = UDim2.fromOffset(24, y), Size = UDim2.new(0.3, 0, 0, 24), TextSize = 12, TextColor3 = DIM, Text = name })
+			slider(frame, control({ Position = UDim2.new(1, -8, 0, y) }), { 0, 1, 0.01 }, parts[index], function(picked)
+				parts[index] = picked
+				local color = Color3.fromHSV(parts[1], parts[2], parts[3])
+				swatch.BackgroundColor3, swatch.Text = color, ""
+				onChange(color)
+			end)
+		end
+		if canFollow then
+			button(frame, { Position = UDim2.new(0.5, -76, 0, 7), Size = UDim2.fromOffset(60, 20), Text = "Follow", TextSize = 11 }, function()
+				onChange(false)
+				showPage(true)
+			end)
+		end
+	end
+
+	local function settingRow(path, key, title)
+		local full = menu.Group and "Groups." .. menu.Group .. "." .. path or path
+		local value = ESP:Get(full)
+		title = title or spaced(key)
+		local isSound = string.find(path, "^Sounds%.") and type(value) == "string"
+		local choices = Options[path]
+		if isSound then
+			choices = {}
+			for name in pairs(SoundIds) do
+				table.insert(choices, name)
+			end
+			table.sort(choices)
+		end
+		local function set(picked)
+			ESP:Set(full, picked)
+		end
+
+		if choices then
+			local function pick(offset)
+				local at = table.find(choices, ESP:Get(full)) or 1
+				set(choices[(at - 1 + offset) % #choices + 1])
+				if isSound then
+					ESP:PlaySound(ESP:Get(full))
+				end
+				showPage(true)
+			end
+			local object = button(row(title), control({ Text = "<   " .. value .. "   >" }), function()
+				pick(1)
+			end)
+			object.MouseButton2Click:Connect(function()
+				pick(-1)
+			end)
+		elseif string.find(key, "Color$") or typeof(value) == "Color3" then
+			colorRow(path, title, value, string.find(key, "Color$") ~= nil, set)
+		elseif type(value) == "boolean" then
+			switch(row(title), value, function()
+				set(not value)
+				showPage(true)
+			end)
+		elseif type(value) == "number" then
+			slider(row(title), control(), rangeFor(path, key, lookup(Defaults, splitPath(path), 1)), value, set)
+		elseif type(value) == "string" then
+			local box = rounded(new("TextBox", control({
+				BackgroundColor3 = LINE, Font = PLAIN, TextSize = 12, TextColor3 = WHITE, Text = value, ClearTextOnFocus = false, ClipsDescendants = true,
+			}), row(title)), 6)
+			box.FocusLost:Connect(function()
+				set(box.Text)
+				if path ~= "Sky.Preset" and string.find(path, "^Sky%.") and box.Text ~= "" then
+					ESP:Set("Sky", { Preset = "Custom", Enabled = true })
+					showPage(true)
+				end
+			end)
+		elseif typeof(value) == "table" and typeof(value[1]) == "Color3" then
+			for index, color in ipairs(value) do
+				colorRow(path .. index, title .. " " .. index, color, false, function(picked)
+					local list = copy(ESP:Get(full))
+					list[index] = picked
+					set(list)
+				end)
+			end
+		end
+	end
+
+	local function sortedKeys(source)
+		local keys = {}
+		for key, value in pairs(source) do
+			if not isGroupOfSettings(value) then
+				table.insert(keys, key)
+			end
+		end
+		table.sort(keys, function(a, b)
+			local rankA, rankB = a == "Enabled" and 0 or a == "Preset" and 1 or 2, b == "Enabled" and 0 or b == "Preset" and 1 or 2
+			if rankA ~= rankB then
+				return rankA < rankB
+			end
+			return a < b
+		end)
+		return keys
+	end
+
+	-- every setting of a section, or only those whose name contains `query`
+	local function sectionRows(section, query)
+		local general = section == "General"
+		local titled = false
+		for _, key in ipairs(sortedKeys(general and Defaults or Defaults[section])) do
+			local path = general and key or section .. "." .. key
+			if not query or string.find(string.lower(spaced(section) .. " " .. spaced(key)), query, 1, true) then
+				if query and not titled then
+					titled = true
+					heading(spaced(section))
+				end
+				settingRow(path, key)
+			end
+		end
+	end
+
+	local function presetTiles(path, columns, height, image)
+		local items = {}
+		for _, name in ipairs(Options[path]) do
+			local current = ESP:Get(path) == name
+			local section = string.match(path, "^(%w+)%.Preset$")
+			local lit = current and (not section or Config[section].Enabled)
+			table.insert(items, { name, function()
+				ESP:Set(path, name)
+				if section then -- picking a lit tile again turns it off
+					ESP:Set(section .. ".Enabled", not lit)
+				end
+				showPage(true)
+			end, lit, image and World.SkyImage(name) })
+		end
+		tiles(columns, height, items)
+	end
+
+	local pages = {}
+
+	function pages.Test()
+		local demo, grenade, count = World.TestState()
+		local function test(kind)
+			return function()
+				ESP:Test(kind)
+			end
+		end
+		heading("Dummy")
+		tiles(3, 40, {
+			{ "Spawn moving", function()
+				ESP:SpawnDummy(true)
+				showPage(true)
+			end },
+			{ "Spawn still", function()
+				ESP:SpawnDummy(false)
+				showPage(true)
+			end },
+			{ count > 0 and "Remove all (" .. count .. ")" or "Remove all", function()
+				ESP:ClearDummies()
+				showPage(true)
+			end },
+		})
+		heading("Play an effect")
+		tiles(3, 40, {
+			{ "Body hit", test("Body") },
+			{ "Headshot", test("Headshot") },
+			{ "Shield hit", test("Shield") },
+			{ "Eliminate", test("Eliminate") },
+			{ "Grenade path", function()
+				ESP:TestGrenade(not grenade)
+				showPage(true)
+			end, grenade },
+			{ "Auto demo", function()
+				ESP:Demo(not demo)
+				showPage(true)
+			end, demo },
+		})
+		heading("Live")
+		local frame = row("", 34)
+		menu.Status = text(frame, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -24, 1, 0), Font = BOLD, TextSize = 12, Text = "" })
+	end
+
+	function pages.Style()
+		heading("Look")
+		presetTiles("Look", 3, 36)
+		heading("Colours")
+		local items = {}
+		for _, name in ipairs(ESP:Themes()) do
+			table.insert(items, { name, function()
+				menu.Theme = name
+				ESP:Theme(name)
+				showPage(true)
+			end, menu.Theme == name })
+		end
+		tiles(4, 32, items)
+		heading("Shader")
+		presetTiles("Shader.Preset", 5, 32)
+		heading("Skybox")
+		presetTiles("Sky.Preset", 4, 58, true)
+	end
+
+	function showPage(keepScroll)
+		local body = menu.Body
+		local scroll = keepScroll and body.CanvasPosition or Vector2.new(0, 0)
+		body:ClearAllChildren()
+		menu.Order, menu.Status = 0, nil
+		new("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, body)
+
+		local searching = menu.Query ~= ""
+		local current = TABS[menu.Tab]
+		local section = current[menu.Section + 1]
+		for index, tab in ipairs(menu.Tabs) do
+			local lit = index == menu.Tab and not searching
+			tab.TextColor3 = lit and BACK or DIM
+			tab.BackgroundColor3 = lit and Config.Menu.Accent or BACK
+		end
+		menu.Chips:ClearAllChildren()
+		local groupable = not searching and section ~= nil and table.find(TARGET_SECTIONS, section) ~= nil
+		if not groupable then
+			menu.Group = nil
+		end
+		menu.GroupButton.Visible = groupable
+		menu.GroupButton.Text = "For: " .. (menu.Group or "Everyone")
+		local chips = not searching and #current > 2
+		menu.Chips.Visible = chips
+		local top = 56
+		if chips then
+			local x, y = 0, 0
+			for index = 2, #current do
+				local lit = current[index] == section
+				local name = spaced(current[index])
+				local width = #name * 7 + 20
+				if x + width > 500 then -- next line
+					x, y = 0, y + 29
+				end
+				button(menu.Chips, {
+					Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(width, 24), BackgroundColor3 = lit and grey(70) or CARD, TextColor3 = lit and WHITE or DIM, Text = name, TextSize = 11,
+				}, function()
+					menu.Section, menu.OpenColor = index - 1, nil
+					showPage()
+				end)
+				x = x + width + 5
+			end
+			top = top + y + 34
+		end
+		body.Position = UDim2.fromOffset(146, top)
+		body.Size = UDim2.new(1, -156, 1, -top - 10)
+
+		if searching then
+			for _, tab in ipairs(TABS) do
+				for index = 2, #tab do
+					sectionRows(tab[index], menu.Query)
+				end
+			end
+			if menu.Order == 0 then
+				heading("No setting has that in its name")
+			end
+		elseif section then
+			sectionRows(section)
+		else
+			pages[current[1]]()
+		end
+		body.CanvasPosition = scroll
+	end
+
+	local function openMenu()
+		menu = { Tabs = {}, Tab = 1, Section = 1, Order = 0, Query = "", Connections = {} }
+		menu.Gui = new("ScreenGui", {
+			Name = "rev.hook menu", IgnoreGuiInset = true, ResetOnSpawn = false, DisplayOrder = 1001, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+		}, gui.Parent)
+		-- Modal frees the mouse in first person while the menu is open
+		local window = new("TextButton", {
+			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(660, 460),
+			BackgroundColor3 = BACK, AutoButtonColor = false, Modal = true, Text = "",
+		}, menu.Gui)
+		rounded(window, 12)
+		local edge = new("UIStroke", { Color = WHITE, Thickness = 1.5, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, window)
+		menu.Edge = new("UIGradient", { Color = threeColors({ WHITE, grey(60), grey(25) }), Rotation = 30 }, edge)
+		local scale = new("UIScale", { Scale = 0.92 }, window)
+		TweenService:Create(scale, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+
+		text(window, { Position = UDim2.fromOffset(18, 0), Size = UDim2.fromOffset(130, 50), Font = BOLD, TextSize = 17, Text = "rev.hook", TextColor3 = WHITE })
+		local search = rounded(new("TextBox", {
+			Position = UDim2.fromOffset(146, 13), Size = UDim2.fromOffset(200, 26), BackgroundColor3 = CARD, Font = PLAIN, TextSize = 12, TextColor3 = WHITE,
+			PlaceholderText = "Search settings", PlaceholderColor3 = DIM, Text = "", ClearTextOnFocus = false,
+		}, window), 6)
+		search:GetPropertyChangedSignal("Text"):Connect(function()
+			menu.Query = string.lower(search.Text)
+			showPage()
+		end)
+		button(window, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 13), Size = UDim2.fromOffset(26, 26), Text = "X" }, function()
+			ESP:Menu(false)
+		end)
+		menu.GroupButton = button(window, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -46, 0, 13), Size = UDim2.fromOffset(140, 26) }, function()
+			local groups = {}
+			for name in pairs(Config.Groups) do
+				table.insert(groups, name)
+			end
+			table.sort(groups)
+			-- after the last group comes Everyone again
+			menu.Group = groups[(menu.Group and table.find(groups, menu.Group) or 0) + 1]
+			showPage()
+		end)
+
+		for index, tab in ipairs(TABS) do
+			menu.Tabs[index] = button(window, { Position = UDim2.fromOffset(12, 56 + (index - 1) * 34), Size = UDim2.fromOffset(122, 30), Text = tab[1], TextSize = 13 }, function()
+				menu.Tab, menu.Section, menu.OpenColor = index, 1, nil
+				if menu.Query ~= "" then
+					search.Text = ""
+				end
+				showPage()
+			end)
+		end
+		for index, action in ipairs({
+			{ "Save", function(object)
+				ESP:Save("default")
+				object.Text = "Saved"
+			end },
+			{ "Load", function(object)
+				object.Text = ESP:Load("default") and "Loaded" or "No save"
+				showPage()
+			end },
+			{ "Reset all", function()
+				ESP:Reset()
+				showPage()
+			end },
+		}) do
+			local object
+			object = button(window, { Position = UDim2.new(0, 12, 1, -106 + (index - 1) * 32), Size = UDim2.fromOffset(122, 26), BackgroundColor3 = CARD, TextColor3 = grey(190), Text = action[1] }, function()
+				action[2](object)
+			end)
+		end
+
+		menu.Chips = new("Frame", { Position = UDim2.fromOffset(146, 56), Size = UDim2.new(1, -156, 0, 0), BackgroundTransparency = 1 }, window)
+		menu.Body = new("ScrollingFrame", {
+			BackgroundTransparency = 1, ScrollBarThickness = 3, ScrollBarImageColor3 = grey(90),
+			CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		}, window)
+
+		-- dragging: sliders set menu.Drag, the top strip moves the window
+		window.InputBegan:Connect(function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 and input.Position.Y - window.AbsolutePosition.Y < 50 then
+				local startX, startY = input.Position.X, input.Position.Y
+				local from = window.Position
+				menu.Drag = function(x, y)
+					window.Position = UDim2.new(from.X.Scale, from.X.Offset + x - startX, from.Y.Scale, from.Y.Offset + y - startY)
+				end
+			end
+		end)
+		table.insert(menu.Connections, UserInputService.InputChanged:Connect(function(input)
+			local kind = input.UserInputType
+			if menu.Drag and (kind == Enum.UserInputType.MouseMovement or kind == Enum.UserInputType.Touch) then
+				menu.Drag(input.Position.X, input.Position.Y)
+			end
+		end))
+		table.insert(menu.Connections, UserInputService.InputEnded:Connect(function(input)
+			local kind = input.UserInputType
+			if kind == Enum.UserInputType.MouseButton1 or kind == Enum.UserInputType.Touch then
+				menu.Drag = nil
+			end
+		end))
+		showPage()
+	end
+
+	function World.StepMenu(fps)
+		if not menu then
+			return
+		end
+		menu.Edge.Rotation = floor(clock * 40) % 360
+		if menu.Status then
+			menu.Status.Text = string.format("%d fps     %d targets     %d effects     quality %d%%", round(fps), #entityList, #effects, round(View.quality * 100))
+		end
+	end
+
+	-- ESP:Menu() toggles; ESP:Menu(true) and ESP:Menu(false) open and close
+	function ESP:Menu(open)
+		if open == nil then
+			open = menu == nil
+		end
+		if open and not menu then
+			assert(started, "call ESP:Start() first")
+			openMenu()
+		elseif not open and menu then
+			for _, connection in ipairs(menu.Connections) do
+				connection:Disconnect()
+			end
+			menu.Gui:Destroy()
+			menu = nil
+		end
+	end
 end
 
 ESP:Flag("VISIBLE", function(entity)
 	return entity.Seen
-end, rgb(95, 240, 180))
+end, WHITE)
 ESP:Flag("TARGET", function(entity)
 	return entity == target
-end, rgb(255, 201, 77))
+end, grey(200))
 ESP:Flag("LOW HP", function(entity)
 	return entity.Humanoid ~= nil and entity.Health / entity.MaxHealth < 0.35
-end, rgb(255, 128, 118))
+end, grey(150))
 
 -- running the loader twice replaces the first copy
 local shared = getgenv and getgenv() or _G
