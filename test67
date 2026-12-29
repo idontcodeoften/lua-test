@@ -80,7 +80,7 @@ local Config = {
 
 	-- Auto shows numbers from health drops without calling ESP:Hit
 	Damage = {
-		Enabled = true, Auto = "Target", Stack = false, Style = "Big", Motion = "Rise", Font = "LuckiestGuy", TextSize = 38, HeadshotSize = 52, Stroke = 4, Tilt = -6,
+		Enabled = true, Auto = "Off", Stack = false, Style = "Big", Motion = "Rise", Font = "LuckiestGuy", TextSize = 38, HeadshotSize = 52, Stroke = 4, Tilt = -6,
 		Life = 1.2, Rise = 36, Offset = 60, Spread = 10, Burst = true,
 		BodyColor = grey(215), HeadshotColor = WHITE, ShieldColor = grey(150),
 	},
@@ -90,7 +90,7 @@ local Config = {
 	Ghost = { Enabled = true, Color = false, Material = "ForceField", Life = 0.8 },
 	-- OnDeath "Mine" needs a recent hit or the current target
 	Elimination = {
-		Enabled = true, OnDeath = "Mine", Dissolve = true, Style = "Cubes", Streak = true, StreakTime = 8, LightBeam = true, MaxCubes = 48, CubeColors = { WHITE, grey(150), grey(70) },
+		Enabled = false, OnDeath = "Mine", Dissolve = true, Style = "Cubes", Streak = true, StreakTime = 8, LightBeam = true, MaxCubes = 48, CubeColors = { WHITE, grey(150), grey(70) },
 		Banner = true, BannerStyle = "Big", BannerText = "ELIMINATED", BannerY = 0.72, BannerLife = 2.4, BannerColor = grey(190), BannerFont = "LuckiestGuy", Feed = true,
 	},
 	Trajectory = { Enabled = true, Color = grey(220), Thickness = 2, Dashed = true },
@@ -139,7 +139,7 @@ local Config = {
 	},
 	UI = { AutoScale = true, Scale = 1 }, -- AutoScale shrinks tags, HUD and FOV on small screens
 	-- TouchButton: an on-screen button on phones and tablets
-	Menu = { Enabled = true, TouchButton = true, Key = "RightShift", Accent = grey(200) },
+	Menu = { Enabled = true, TouchButton = true, Key = "Insert", Accent = grey(200) },
 
 	-- Each group can override any setting above that is drawn on a target
 	Groups = {
