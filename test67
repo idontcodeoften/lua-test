@@ -61,7 +61,7 @@ local Config = {
 	Shield = { Enabled = true, Side = "Bottom", Thickness = 5, Segments = 0, Color = grey(160) },
 	Ammo = { Enabled = true, Side = "Bottom", Thickness = 4, Segments = 0, Color = grey(110) },
 	-- Format tokens: {name} {user} {distance} {health} {maxhealth} {percent} {shield} {weapon} {team} {group}
-	Name = { Enabled = true, Side = "Top", Format = "{name}", Case = "Normal", Color = WHITE, Font = "LuckiestGuy", TextSize = 18, Stroke = 2 },
+	Name = { Enabled = true, Side = "Top", Format = "{name}", Case = "Normal", Gradient = false, Color = WHITE, Font = "LuckiestGuy", TextSize = 18, Stroke = 2 },
 	Info = { Enabled = true, Side = "Bottom", Format = "{distance}  {weapon}", Case = "Upper", Color = WHITE, WeaponColor = grey(165), Font = "LuckiestGuy", TextSize = 15, Stroke = 2 },
 	Text = { ScaleWithDistance = true, FullSizeUntil = 60, MinScale = 0.6 },
 	-- How name and info are arranged. Declutter: boxes shorter than this many pixels keep only the name.
@@ -138,9 +138,6 @@ local Config = {
 		TargetFPS = 60,
 	},
 	UI = { AutoScale = true, Scale = 1 }, -- AutoScale shrinks tags, HUD and FOV on small screens
-	-- TouchButton: an on-screen button on phones and tablets
-	Menu = { Enabled = true, TouchButton = true, Key = "Insert", Accent = grey(200) },
-
 	-- Each group can override any setting above that is drawn on a target
 	Groups = {
 		Enemy = { Enabled = true },
@@ -163,7 +160,7 @@ local TARGET_SECTIONS = {
 }
 
 local FONTS = {
-	"LuckiestGuy", "GothamBold", "GothamBlack", "Gotham", "BuilderSansBold", "Bangers", "FredokaOne", "TitanOne", "Oswald", "Michroma",
+	"Fortnite", "LuckiestGuy", "GothamBold", "GothamBlack", "Gotham", "BuilderSansBold", "Bangers", "FredokaOne", "Oswald", "Michroma",
 	"Arcade", "Code", "RobotoMono", "Ubuntu", "SourceSansBold", "Arimo", "Jura", "SciFi", "PermanentMarker", "Kalam",
 }
 local SIDES, FOLLOW = { "Left", "Right", "Top", "Bottom" }, { "Cursor", "Center" }
@@ -263,6 +260,17 @@ local Themes = {
 -- How you aim (FOV radius, follow, targeting) is never touched.
 local Presets = {
 	Default = {},
+	Gradient = { Look = "Mixed", Set = {
+		["Colors.Mode"] = "Static", ["Colors.Static"] = { rgb(170, 90, 255), rgb(80, 220, 255) }, ["Colors.Visible"] = { rgb(170, 90, 255), rgb(80, 220, 255) },
+		["Colors.TargetTint"] = false, ["Box.Style"] = "Full", ["Box.Rounding"] = 5, ["Box.Thickness"] = 2, ["Box.Outline"] = false, ["Box.Scan"] = false,
+		["Box.FillTop"] = 0.55, ["Box.FillBottom"] = 0.92, ["Box.GradientSpin"] = 90, ["Box.Glow"] = true,
+		["Chams.Enabled"] = false, ["Skeleton.Enabled"] = false, ["Tags.Layout"] = "Plain", ["Tags.Avatar"] = false,
+		["Name.Font"] = "Fortnite", ["Name.TextSize"] = 17, ["Name.Stroke"] = 1, ["Name.Gradient"] = true,
+		["Info.Font"] = "Fortnite", ["Info.TextSize"] = 13, ["Info.Stroke"] = 1, ["Info.Case"] = "Normal", ["Info.WeaponColor"] = WHITE,
+		["Health.Thickness"] = 4, ["Health.Number"] = false, ["Health.LowColor"] = rgb(255, 60, 60), ["Health.MidColor"] = rgb(255, 220, 60), ["Health.HighColor"] = rgb(70, 255, 120),
+		["Flags.Enabled"] = false, ["FOV.Colors"] = { WHITE, rgb(170, 90, 255), rgb(80, 220, 255) }, ["FOV.Fill"] = false,
+		["Damage.Font"] = "Fortnite", ["Elimination.BannerFont"] = "Fortnite",
+	} },
 	Clean = { Look = "CS2", Set = {
 		["Tags.Layout"] = "Compact", ["Box.Fill"] = false, ["Skeleton.Enabled"] = false, ["Chams.Enabled"] = false, ["Flags.Enabled"] = false,
 		["FOV.Style"] = "Solid", ["FOV.Glow"] = false, ["FOV.Fill"] = false, ["FOV.Thickness"] = 1, ["Log.Enabled"] = false, ["Halo.Enabled"] = false,
@@ -523,16 +531,41 @@ local function moveLineWorld(line, a, b)
 	moveLineLocal(line, ax, ay, ad, bx, by, bd)
 end
 
+-- "Fortnite" is a font file in the workspace; without it LuckiestGuy stands in
+local fortniteFace
+local function setFont(label, name)
+	if name ~= "Fortnite" then
+		label.Font = Enum.Font[name]
+		return
+	end
+	if fortniteFace == nil then
+		local ok, face = pcall(function()
+			local json = "rev.hook/fonts/esp_fortnite.json"
+			assert(isfile("rev.hook/fonts/fortnite.otf"))
+			writefile(json, game:GetService("HttpService"):JSONEncode({ name = "Fortnite", faces = { {
+				name = "Regular", weight = 400, style = "normal", assetId = getcustomasset("rev.hook/fonts/fortnite.otf"),
+			} } }))
+			return Font.new(getcustomasset(json))
+		end)
+		fortniteFace = ok and face or false
+	end
+	if fortniteFace then
+		label.FontFace = fortniteFace
+	else
+		label.Font = Enum.Font.LuckiestGuy
+	end
+end
+
 -- style: { Font, TextSize, Stroke, Color }
 local function newText(parent, style, props)
 	local object = new("TextLabel", {
 		BackgroundTransparency = 1,
-		Font = Enum.Font[style.Font],
 		TextSize = style.TextSize,
 		TextColor3 = style.Color or WHITE,
 		Text = "",
 		AutomaticSize = Enum.AutomaticSize.XY,
 	}, nil)
+	setFont(object, style.Font)
 	for key, value in pairs(props) do
 		object[key] = value
 	end
@@ -1247,6 +1280,11 @@ local function setColors(view, first, second)
 			view[name].TextColor3 = first
 		end
 	end
+	if view.Name and S.Name.Gradient then
+		view.NameGradient = view.NameGradient or new("UIGradient", { Rotation = 90 }, view.Name)
+		view.NameGradient.Color = ColorSequence.new(first:Lerp(WHITE, 0.6), first)
+		view.Name.TextColor3 = WHITE
+	end
 	if view.HeadDot then
 		view.HeadDot.BackgroundColor3 = first
 	end
@@ -1260,6 +1298,7 @@ end
 local entities, entityList = {}, {}
 local target, manualTarget = nil, nil
 local providers, flags = {}, {}
+local painter = nil
 local playerOptions, filter = {}, nil
 
 local function assignGroup(entity)
@@ -2022,10 +2061,10 @@ local function updateFlags(entity, view)
 					BackgroundColor3 = INK,
 					AutomaticSize = Enum.AutomaticSize.X,
 					Size = UDim2.fromOffset(0, settings.TextSize + 4),
-					Font = Enum.Font[settings.Font],
 					TextSize = settings.TextSize,
 					LayoutOrder = used,
 				}, view.Flags)
+				setFont(label, settings.Font)
 				new("UIPadding", { PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5) }, label)
 				new("UICorner", { CornerRadius = UDim.new(0, 3) }, label)
 				fades(view, label, "BackgroundTransparency", settings.Background and 0.2 or 1)
@@ -2153,6 +2192,9 @@ local function slowUpdate(entity, distance)
 		entity.AmmoValue, entity.AmmoMax = readAmmo(entity)
 	end
 
+	if painter then
+		entity.PaintFirst, entity.PaintSecond = painter(entity)
+	end
 	updateTrail(entity)
 	local view = entity.View
 	if not view or not view.Shown then
@@ -2252,9 +2294,13 @@ function updateColors(entity)
 	local visible, flash = floor(entity.Visible * 20) / 20, colors.HitFlash and floor(entity.Flash * 10) / 10 or 0
 	local lock = colors.TargetTint and floor(entity.Lock * 20) / 20 or 0
 	local base = baseStep(entity, colors)
-	if entity.VisibleStep ~= visible or entity.LockStep ~= lock or entity.FlashStep ~= flash or entity.BaseStep ~= base then
+	if entity.VisibleStep ~= visible or entity.LockStep ~= lock or entity.FlashStep ~= flash or entity.BaseStep ~= base or entity.Painted ~= entity.PaintFirst then
 		entity.VisibleStep, entity.LockStep, entity.FlashStep, entity.BaseStep = visible, lock, flash, base
+		entity.Painted = entity.PaintFirst
 		local first, second = baseColors(entity, colors, base)
+		if entity.PaintFirst then
+			first, second = entity.PaintFirst, entity.PaintSecond or entity.PaintFirst
+		end
 		entity.First = first:Lerp(colors.Target[1], lock):Lerp(WHITE, flash * 0.8)
 		entity.Second = second:Lerp(colors.Target[2], lock):Lerp(WHITE, flash * 0.8)
 	end
@@ -3855,7 +3901,6 @@ local function step(dt)
 	end
 	pending.Views, pending.Fov, pending.World = nil, nil, nil
 	World.Step(dt)
-	World.StepMenu(View.fps or 0)
 	stepFit()
 	local cursor = UserInputService:GetMouseLocation()
 	local x, y = cursor.X, cursor.Y
@@ -3979,28 +4024,10 @@ function ESP:Start(options)
 	table.insert(connections, LocalPlayer.CharacterAdded:Connect(function(character)
 		visibilityParams.FilterDescendantsInstances = { character, worldFolder }
 	end))
-	table.insert(connections, UserInputService.InputBegan:Connect(function(input, typing)
-		if not typing and Config.Menu.Enabled and input.KeyCode.Name == Config.Menu.Key then
-			self:Menu()
-		end
-	end))
 	table.insert(connections, Players.PlayerAdded:Connect(trackPlayer))
 	table.insert(connections, Players.PlayerRemoving:Connect(untrackPlayer))
 	for _, player in ipairs(Players:GetPlayers()) do
 		trackPlayer(player)
-	end
-	if UserInputService.TouchEnabled then
-		local open = new("TextButton", {
-			AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 6), Size = UDim2.fromOffset(44, 44), ZIndex = 5,
-			BackgroundColor3 = INK, BackgroundTransparency = 0.25, Font = Enum.Font.GothamBold, TextSize = 16, TextColor3 = WHITE, Text = "rev",
-			Visible = Config.Menu.TouchButton,
-		}, gui)
-		new("UICorner", { CornerRadius = UDim.new(1, 0) }, open)
-		new("UIStroke", { Color = grey(150), Thickness = 1.5, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, open)
-		open.MouseButton1Click:Connect(function()
-			self:Menu()
-		end)
-		View.touchButton = open
 	end
 	-- just after the camera moves, so boxes do not trail a frame behind
 	RunService:BindToRenderStep(STEP_NAME, Enum.RenderPriority.Camera.Value + 1, step)
@@ -4029,12 +4056,20 @@ local function isGroupOfSettings(value)
 	return typeof(value) == "table" and #value == 0
 end
 
+-- colour settings whose drawing code falls back to the target's colour when false
+local FOLLOWS = {
+	["Box.Color"] = true, ["Chams.FillColor"] = true, ["Chams.OutlineColor"] = true, ["Skeleton.Color"] = true, ["Name.Color"] = true,
+	["Info.Color"] = true, ["Info.WeaponColor"] = true, ["Trail.Color"] = true, ["LookLine.Color"] = true, ["Tracer.Color"] = true,
+	["Arrows.Color"] = true, ["Lock.Color"] = true, ["Halo.Color"] = true, ["Impact.Color"] = true, ["HitMarker.Color"] = true,
+	["Beam.Color"] = true, ["Ghost.Color"] = true,
+}
+
 local function checkValue(path, key, before, value)
 	local choices = Options[path]
 	if choices then
 		assert(table.find(choices, value), path .. " must be one of: " .. table.concat(choices, ", "))
 	elseif string.find(key, "Color$") then
-		assert(value == false or typeof(value) == "Color3", path .. " must be a Color3, or false to follow the target colour")
+		assert(value == false and FOLLOWS[path] or typeof(value) == "Color3", path .. " must be a Color3" .. (FOLLOWS[path] and ", or false to follow the target colour" or ""))
 	else
 		assert(typeof(value) == typeof(before), path .. " must be a " .. typeof(before))
 	end
@@ -4085,16 +4120,12 @@ function ESP:Set(path, value)
 		World.ShaderPreset(value)
 	end
 
-	if path == "Menu.TouchButton" and started and View.touchButton then
-		View.touchButton.Visible = value
-	end
-
 	local section = keys[1]
 	if section == "FOV" then
 		pending.Fov = true
 	elseif section == "Sky" or section == "Shader" then
 		pending.World = true
-	elseif section ~= "Performance" and section ~= "Sounds" and section ~= "Menu" and section ~= "Enabled" then
+	elseif section ~= "Performance" and section ~= "Sounds" and section ~= "Enabled" then
 		pending.Views = true
 	end
 end
@@ -4108,6 +4139,10 @@ function ESP:Get(path)
 	return value
 end
 
+function ESP:CanFollow(path)
+	return FOLLOWS[path] == true
+end
+
 function ESP:Options(path)
 	return Options[path]
 end
@@ -4116,7 +4151,6 @@ function ESP:Theme(name)
 	local theme = assert(Themes[name], "unknown theme: " .. tostring(name))
 	self:Set("Colors", { Visible = theme[1], Hidden = theme[2] })
 	self:Set("FOV.Colors", theme[3])
-	self:Set("Menu.Accent", theme[1][1])
 end
 
 local Defaults = copy(Config)
@@ -4337,6 +4371,11 @@ function ESP:Flag(name, test, color)
 	end
 end
 
+-- paint(entity) returns the two colours of a target, or nil for the usual ones
+function ESP:Paint(paint)
+	painter = paint
+end
+
 -- "Shield" and "Ammo" return value, max. "Weapon" returns a name.
 function ESP:Provide(kind, source)
 	assert(kind == "Shield" or kind == "Ammo" or kind == "Weapon", "unknown provider: " .. tostring(kind))
@@ -4402,7 +4441,6 @@ function ESP:Unload()
 	for _, connection in pairs(playerConnections) do
 		connection:Disconnect()
 	end
-	self:Menu(false)
 	World.Restore()
 	for index = #entityList, 1, -1 do
 		removeEntity(entityList[index].Model)
@@ -4419,20 +4457,17 @@ function ESP:Unload()
 	throw, target, manualTarget = nil, nil, nil
 end
 
--------------------------------------------------------------------------- menu
+------------------------------------------------------------------ settings UI data
 
--- A function rather than a do block: it gets its own allowance of 200 locals
-local function setupMenu()
-	local TweenService = game:GetService("TweenService")
+-- What a host UI needs to draw these settings; the library has no menu of its own
+do
 	local TABS = {
-		{ "Test" },
-		{ "Style" },
 		{ "Players", "Box", "Chams", "Skeleton", "Health", "Shield", "Ammo", "Tags", "Name", "Info", "Text", "Flags", "Arrows", "Tracer", "Trail", "LookLine", "Colors" },
 		{ "Aim", "FOV", "Crosshair", "Lock", "Halo", "TargetPanel" },
 		{ "Hits", "Damage", "Impact", "HitMarker", "Beam", "Ghost", "Elimination", "Trajectory", "Sounds" },
 		{ "World", "Sky", "Shader" },
 		{ "Screen", "Radar", "Watermark", "Log", "Feed" },
-		{ "System", "General", "UI", "Performance", "Menu" },
+		{ "System", "General", "UI", "Performance" },
 	}
 	-- { lowest, highest, step }, by path or by setting name; the rest come from the default
 	local RANGES = {
@@ -4448,227 +4483,14 @@ local function setupMenu()
 		["Shader.BloomIntensity"] = { 0, 3, 0.05 }, ["Shader.BloomSize"] = { 1, 56, 1 }, ["Shader.BloomThreshold"] = { 0, 4, 0.05 }, ["Shader.Haze"] = { 0, 10, 0.1 },
 		["Shader.Time"] = { 0, 24, 0.1 }, ["Shader.FocusDistance"] = { 5, 200, 5 }, ["Performance.TargetFPS"] = { 30, 240, 10 }, ["Performance.HalfRateDistance"] = { 0, 500, 10 },
 	}
-	local BACK, CARD, LINE, DIM = grey(14), grey(24), grey(42), grey(140)
-	local BOLD, PLAIN, LEFT = Enum.Font.GothamBold, Enum.Font.Gotham, Enum.TextXAlignment.Left
-	local menu, showPage
-
-	local function spaced(name) -- "TargetPanel" to "Target Panel"
-		return (string.gsub(name, "(%l)(%u)", "%1 %2"))
+	function ESP:Sections()
+		return TABS
 	end
 
-	local function rangeFor(path, key, default)
-		local range = RANGES[path] or RANGES[key]
-		if range then
-			return range
-		elseif default >= 0 and default <= 1 then
-			return { 0, 1, 0.01 }
-		end
-		return { min(0, default * 4), max(10, abs(default) * 4), default % 1 == 0 and 1 or 0.05 }
-	end
-
-	local function rounded(object, radius)
-		new("UICorner", { CornerRadius = UDim.new(0, radius) }, object)
-		return object
-	end
-
-	local function button(parent, props, onClick)
-		local object = new("TextButton", { BackgroundColor3 = LINE, AutoButtonColor = true, Font = BOLD, TextSize = 12, TextColor3 = WHITE, Text = "" }, nil)
-		for key, value in pairs(props) do
-			object[key] = value
-		end
-		rounded(object, 6)
-		object.Parent = parent
-		if onClick then
-			object.MouseButton1Click:Connect(onClick)
-		end
-		return object
-	end
-
-	local function text(parent, props)
-		local object = new("TextLabel", { BackgroundTransparency = 1, Font = PLAIN, TextSize = 13, TextColor3 = WHITE, TextXAlignment = LEFT }, nil)
-		for key, value in pairs(props) do
-			object[key] = value
-		end
-		object.Parent = parent
-		return object
-	end
-
-	local function nextOrder()
-		menu.Order = menu.Order + 1
-		return menu.Order
-	end
-
-	local function row(title, height)
-		local frame = rounded(new("Frame", { BackgroundColor3 = CARD, Size = UDim2.new(1, -8, 0, height or 34), LayoutOrder = nextOrder() }, menu.Body), 6)
-		text(frame, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(0.45, 0, 0, 34), Text = title })
-		return frame
-	end
-
-	local function heading(title)
-		text(menu.Body, { Size = UDim2.new(1, -8, 0, 24), Font = BOLD, TextSize = 11, TextColor3 = DIM, Text = string.upper(title), LayoutOrder = nextOrder() })
-	end
-
-	-- A block of equal tiles. items: { text, onClick, selected, image }
-	local function tiles(columns, height, items)
-		local rows = math.ceil(#items / columns)
-		local block = new("Frame", { BackgroundTransparency = 1, Size = UDim2.new(1, -8, 0, rows * (height + 6) + 2), LayoutOrder = nextOrder() }, menu.Body)
-		for index, item in ipairs(items) do
-			local x, y = (index - 1) % columns, floor((index - 1) / columns)
-			local tile = button(block, {
-				Position = UDim2.new(x / columns, 2, 0, y * (height + 6) + 2), Size = UDim2.new(1 / columns, -6, 0, height), BackgroundColor3 = CARD, Text = item[4] and "" or item[1],
-			}, item[2])
-			if item[4] then
-				rounded(new("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Image = item[4], ScaleType = Enum.ScaleType.Crop }, tile), 6)
-				local strip = text(tile, { Position = UDim2.new(0, 0, 1, -20), Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 0.35, BackgroundColor3 = BACK, Font = BOLD, TextSize = 11, Text = item[1], TextXAlignment = Enum.TextXAlignment.Center })
-				rounded(strip, 6)
-			end
-			if item[3] then
-				new("UIStroke", { Color = Config.Menu.Accent, Thickness = 2, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, tile)
-			end
-		end
-	end
-
-	local CONTROL = { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -8, 0, 5), Size = UDim2.new(0.5, 0, 0, 24) }
-	local function control(extra)
-		return merge(merge({}, CONTROL), extra or {})
-	end
-
-	local function slider(parent, props, range, value, onChange)
-		local track = button(parent, props)
-		track.AutoButtonColor = false
-		local fill = rounded(new("Frame", { BackgroundColor3 = Config.Menu.Accent, BackgroundTransparency = 0.6 }, track), 6)
-		local label = text(track, { Size = UDim2.fromScale(1, 1), Font = BOLD, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 2 })
-		local function show()
-			fill.Size = UDim2.fromScale(clamp01((value - range[1]) / (range[2] - range[1])), 1)
-			label.Text = range[3] >= 1 and tostring(round(value)) or string.format("%.2f", value)
-		end
-		show()
-		local function drag(x)
-			local fraction = clamp01((x - track.AbsolutePosition.X) / max(1, track.AbsoluteSize.X))
-			local picked = range[1] + floor(fraction * (range[2] - range[1]) / range[3] + 0.5) * range[3]
-			picked = min(range[2], floor(picked * 1000 + 0.5) / 1000)
-			if picked ~= value then
-				value = picked
-				show()
-				onChange(value)
-			end
-		end
-		track.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-				menu.Drag = drag
-				drag(input.Position.X)
-			end
-		end)
-	end
-
-	local function switch(frame, on, onClick)
-		local pill = button(frame, control({ Size = UDim2.fromOffset(44, 22), Position = UDim2.new(1, -8, 0, 6), BackgroundColor3 = on and Config.Menu.Accent or LINE }), onClick)
-		pill:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(1, 0)
-		local knob = new("Frame", {
-			AnchorPoint = Vector2.new(on and 1 or 0, 0.5), Position = UDim2.new(on and 1 or 0, on and -3 or 3, 0.5, 0), Size = UDim2.fromOffset(16, 16), BackgroundColor3 = on and BACK or DIM,
-		}, pill)
-		new("UICorner", { CornerRadius = UDim.new(1, 0) }, knob)
-	end
-
-	local function colorRow(id, title, value, canFollow, onChange)
-		local open = menu.OpenColor == id
-		local frame = row(title, open and 122 or 34)
-		local swatch = button(frame, control({ BackgroundColor3 = value or LINE, Text = value and "" or "Follows target" }), function()
-			menu.OpenColor = not open and id or nil
-			showPage(true)
-		end)
-		if value then
-			new("UIStroke", { Color = grey(80), Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, swatch)
-		end
-		if not open then
-			return
-		end
-		local hue, saturation, brightness = (value or WHITE):ToHSV()
-		local parts = { hue, saturation, brightness }
-		for index, name in ipairs({ "Hue", "Saturation", "Brightness" }) do
-			local y = 6 + index * 28
-			text(frame, { Position = UDim2.fromOffset(24, y), Size = UDim2.new(0.3, 0, 0, 24), TextSize = 12, TextColor3 = DIM, Text = name })
-			slider(frame, control({ Position = UDim2.new(1, -8, 0, y) }), { 0, 1, 0.01 }, parts[index], function(picked)
-				parts[index] = picked
-				local color = Color3.fromHSV(parts[1], parts[2], parts[3])
-				swatch.BackgroundColor3, swatch.Text = color, ""
-				onChange(color)
-			end)
-		end
-		if canFollow then
-			button(frame, { Position = UDim2.new(0.5, -76, 0, 7), Size = UDim2.fromOffset(60, 20), Text = "Follow", TextSize = 11 }, function()
-				onChange(false)
-				showPage(true)
-			end)
-		end
-	end
-
-	local function settingRow(path, key, title)
-		local full = menu.Group and "Groups." .. menu.Group .. "." .. path or path
-		local value = ESP:Get(full)
-		title = title or spaced(key)
-		local isSound = string.find(path, "^Sounds%.") and type(value) == "string"
-		local choices = Options[path]
-		if isSound then
-			choices = {}
-			for name in pairs(SoundIds) do
-				table.insert(choices, name)
-			end
-			table.sort(choices)
-		end
-		local function set(picked)
-			ESP:Set(full, picked)
-		end
-
-		if choices then
-			local function pick(offset)
-				local at = table.find(choices, ESP:Get(full)) or 1
-				set(choices[(at - 1 + offset) % #choices + 1])
-				if isSound then
-					ESP:PlaySound(ESP:Get(full))
-				end
-				showPage(true)
-			end
-			local object = button(row(title), control({ Text = "<   " .. value .. "   >" }), function()
-				pick(1)
-			end)
-			object.MouseButton2Click:Connect(function()
-				pick(-1)
-			end)
-		elseif string.find(key, "Color$") or typeof(value) == "Color3" then
-			colorRow(path, title, value, string.find(key, "Color$") ~= nil, set)
-		elseif type(value) == "boolean" then
-			switch(row(title), value, function()
-				set(not value)
-				showPage(true)
-			end)
-		elseif type(value) == "number" then
-			slider(row(title), control(), rangeFor(path, key, lookup(Defaults, splitPath(path), 1)), value, set)
-		elseif type(value) == "string" then
-			local box = rounded(new("TextBox", control({
-				BackgroundColor3 = LINE, Font = PLAIN, TextSize = 12, TextColor3 = WHITE, Text = value, ClearTextOnFocus = false, ClipsDescendants = true,
-			}), row(title)), 6)
-			box.FocusLost:Connect(function()
-				set(box.Text)
-				if path ~= "Sky.Preset" and string.find(path, "^Sky%.") and box.Text ~= "" then
-					ESP:Set("Sky", { Preset = "Custom", Enabled = true })
-					showPage(true)
-				end
-			end)
-		elseif typeof(value) == "table" and typeof(value[1]) == "Color3" then
-			for index, color in ipairs(value) do
-				colorRow(path .. index, title .. " " .. index, color, false, function(picked)
-					local list = copy(ESP:Get(full))
-					list[index] = picked
-					set(list)
-				end)
-			end
-		end
-	end
-
-	local function sortedKeys(source)
+	-- setting names of a section, Enabled and Preset first; "General" is the top level
+	function ESP:Keys(section)
 		local keys = {}
-		for key, value in pairs(source) do
+		for key, value in pairs(section == "General" and Defaults or Defaults[section]) do
 			if not isGroupOfSettings(value) then
 				table.insert(keys, key)
 			end
@@ -4683,314 +4505,45 @@ local function setupMenu()
 		return keys
 	end
 
-	-- every setting of a section, or only those whose name contains `query`
-	local function sectionRows(section, query)
-		local general = section == "General"
-		local titled = false
-		for _, key in ipairs(sortedKeys(general and Defaults or Defaults[section])) do
-			local path = general and key or section .. "." .. key
-			if not query or string.find(string.lower(spaced(section) .. " " .. spaced(key)), query, 1, true) then
-				if query and not titled then
-					titled = true
-					heading(spaced(section))
-				end
-				settingRow(path, key)
-			end
+	function ESP:Range(path)
+		local keys = splitPath(path)
+		local range = RANGES[path] or RANGES[keys[#keys]]
+		if range then
+			return range
 		end
+		local default = lookup(Defaults, keys, 1)
+		if default >= 0 and default <= 1 then
+			return { 0, 1, 0.01 }
+		end
+		return { min(0, default * 4), max(10, abs(default) * 4), default % 1 == 0 and 1 or 0.05 }
 	end
 
-	local function presetTiles(path, columns, height, image)
-		local items = {}
-		for _, name in ipairs(Options[path]) do
-			local current = ESP:Get(path) == name
-			local section = string.match(path, "^(%w+)%.Preset$")
-			local lit = current and (not section or Config[section].Enabled)
-			table.insert(items, { name, function()
-				ESP:Set(path, name)
-				if section then -- picking a lit tile again turns it off
-					ESP:Set(section .. ".Enabled", not lit)
-				end
-				showPage(true)
-			end, lit, image and World.SkyImage(name) })
+	function ESP:SoundNames()
+		local names = {}
+		for name in pairs(SoundIds) do
+			table.insert(names, name)
 		end
-		tiles(columns, height, items)
+		table.sort(names)
+		return names
 	end
 
-	local pages = {}
-
-	function pages.Test()
-		local demo, grenade, count = World.TestState()
-		local function test(kind)
-			return function()
-				ESP:Test(kind)
-			end
+	function ESP:GroupNames()
+		local names = {}
+		for name in pairs(Config.Groups) do
+			table.insert(names, name)
 		end
-		heading("Dummy")
-		tiles(3, 40, {
-			{ "Spawn moving", function()
-				ESP:SpawnDummy(true)
-				showPage(true)
-			end },
-			{ "Spawn still", function()
-				ESP:SpawnDummy(false)
-				showPage(true)
-			end },
-			{ count > 0 and "Remove all (" .. count .. ")" or "Remove all", function()
-				ESP:ClearDummies()
-				showPage(true)
-			end },
-		})
-		heading("Play an effect")
-		tiles(3, 40, {
-			{ "Body hit", test("Body") },
-			{ "Headshot", test("Headshot") },
-			{ "Shield hit", test("Shield") },
-			{ "Eliminate", test("Eliminate") },
-			{ "Grenade path", function()
-				ESP:TestGrenade(not grenade)
-				showPage(true)
-			end, grenade },
-			{ "Auto demo", function()
-				ESP:Demo(not demo)
-				showPage(true)
-			end, demo },
-		})
-		heading("Live")
-		local frame = row("", 34)
-		menu.Status = text(frame, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -24, 1, 0), Font = BOLD, TextSize = 12, Text = "" })
+		table.sort(names)
+		return names
 	end
 
-	function pages.Style()
-		heading("Presets")
-		local ready = {}
-		for _, name in ipairs(ESP:Presets()) do
-			table.insert(ready, { name, function()
-				menu.Preset, menu.Theme = name, nil
-				ESP:Preset(name)
-				showPage(true)
-			end, menu.Preset == name })
-		end
-		tiles(5, 36, ready)
-		heading("Tag layout")
-		presetTiles("Tags.Layout", 6, 32)
-		heading("Box")
-		presetTiles("Box.Style", 5, 32)
-		heading("FOV ring")
-		presetTiles("FOV.Style", 5, 32)
-		heading("Elimination")
-		presetTiles("Elimination.Style", 5, 32)
-		heading("Look")
-		presetTiles("Look", 3, 36)
-		heading("Colours")
-		local items = {}
-		for _, name in ipairs(ESP:Themes()) do
-			table.insert(items, { name, function()
-				menu.Theme = name
-				ESP:Theme(name)
-				showPage(true)
-			end, menu.Theme == name })
-		end
-		tiles(4, 32, items)
-		heading("Shader")
-		presetTiles("Shader.Preset", 5, 32)
-		heading("Skybox")
-		presetTiles("Sky.Preset", 4, 58, true)
+	function ESP:IsGroupable(name)
+		return table.find(TARGET_SECTIONS, name) ~= nil
 	end
 
-	function showPage(keepScroll)
-		local body = menu.Body
-		local scroll = keepScroll and body.CanvasPosition or Vector2.new(0, 0)
-		body:ClearAllChildren()
-		menu.Order, menu.Status = 0, nil
-		new("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, body)
-
-		local searching = menu.Query ~= ""
-		local current = TABS[menu.Tab]
-		local section = current[menu.Section + 1]
-		for index, tab in ipairs(menu.Tabs) do
-			local lit = index == menu.Tab and not searching
-			tab.TextColor3 = lit and BACK or DIM
-			tab.BackgroundColor3 = lit and Config.Menu.Accent or BACK
-		end
-		menu.Chips:ClearAllChildren()
-		local groupable = not searching and section ~= nil and table.find(TARGET_SECTIONS, section) ~= nil
-		if not groupable then
-			menu.Group = nil
-		end
-		menu.GroupButton.Visible = groupable
-		menu.GroupButton.Text = "For: " .. (menu.Group or "Everyone")
-		local chips = not searching and #current > 2
-		menu.Chips.Visible = chips
-		local top = 56
-		if chips then
-			local x, y = 0, 0
-			for index = 2, #current do
-				local lit = current[index] == section
-				local name = spaced(current[index])
-				local width = #name * 7 + 20
-				if x + width > 500 then -- next line
-					x, y = 0, y + 29
-				end
-				button(menu.Chips, {
-					Position = UDim2.fromOffset(x, y), Size = UDim2.fromOffset(width, 24), BackgroundColor3 = lit and grey(70) or CARD, TextColor3 = lit and WHITE or DIM, Text = name, TextSize = 11,
-				}, function()
-					menu.Section, menu.OpenColor = index - 1, nil
-					showPage()
-				end)
-				x = x + width + 5
-			end
-			top = top + y + 34
-		end
-		body.Position = UDim2.fromOffset(146, top)
-		body.Size = UDim2.new(1, -156, 1, -top - 10)
-
-		if searching then
-			for _, tab in ipairs(TABS) do
-				for index = 2, #tab do
-					sectionRows(tab[index], menu.Query)
-				end
-			end
-			if menu.Order == 0 then
-				heading("No setting has that in its name")
-			end
-		elseif section then
-			sectionRows(section)
-		else
-			pages[current[1]]()
-		end
-		body.CanvasPosition = scroll
-	end
-
-	local function openMenu()
-		menu = { Tabs = {}, Tab = 1, Section = 1, Order = 0, Query = "", Connections = {} }
-		menu.Gui = new("ScreenGui", {
-			Name = "rev.hook menu", IgnoreGuiInset = true, ResetOnSpawn = false, DisplayOrder = 1001, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-		}, gui.Parent)
-		-- Modal frees the mouse in first person while the menu is open
-		local window = new("TextButton", {
-			AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(660, 460),
-			BackgroundColor3 = BACK, AutoButtonColor = false, Modal = true, Text = "",
-		}, menu.Gui)
-		rounded(window, 12)
-		local edge = new("UIStroke", { Color = WHITE, Thickness = 1.5, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, window)
-		menu.Edge = new("UIGradient", { Color = threeColors({ WHITE, grey(60), grey(25) }), Rotation = 30 }, edge)
-		-- phones are shorter than the window
-		local size = Workspace.CurrentCamera.ViewportSize
-		local fits = min(1, (size.X - 16) / 660, (size.Y - 16) / 460)
-		local scale = new("UIScale", { Scale = 0.92 * fits }, window)
-		TweenService:Create(scale, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = fits }):Play()
-
-		text(window, { Position = UDim2.fromOffset(18, 0), Size = UDim2.fromOffset(130, 50), Font = BOLD, TextSize = 17, Text = "rev.hook", TextColor3 = WHITE })
-		local search = rounded(new("TextBox", {
-			Position = UDim2.fromOffset(146, 13), Size = UDim2.fromOffset(200, 26), BackgroundColor3 = CARD, Font = PLAIN, TextSize = 12, TextColor3 = WHITE,
-			PlaceholderText = "Search settings", PlaceholderColor3 = DIM, Text = "", ClearTextOnFocus = false,
-		}, window), 6)
-		search:GetPropertyChangedSignal("Text"):Connect(function()
-			menu.Query = string.lower(search.Text)
-			showPage()
-		end)
-		button(window, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 13), Size = UDim2.fromOffset(26, 26), Text = "X" }, function()
-			ESP:Menu(false)
-		end)
-		menu.GroupButton = button(window, { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -46, 0, 13), Size = UDim2.fromOffset(140, 26) }, function()
-			local groups = {}
-			for name in pairs(Config.Groups) do
-				table.insert(groups, name)
-			end
-			table.sort(groups)
-			-- after the last group comes Everyone again
-			menu.Group = groups[(menu.Group and table.find(groups, menu.Group) or 0) + 1]
-			showPage()
-		end)
-
-		for index, tab in ipairs(TABS) do
-			menu.Tabs[index] = button(window, { Position = UDim2.fromOffset(12, 56 + (index - 1) * 34), Size = UDim2.fromOffset(122, 30), Text = tab[1], TextSize = 13 }, function()
-				menu.Tab, menu.Section, menu.OpenColor = index, 1, nil
-				if menu.Query ~= "" then
-					search.Text = ""
-				end
-				showPage()
-			end)
-		end
-		for index, action in ipairs({
-			{ "Save", function(object)
-				object.Text = ESP:Save("default") and "Saved" or "Save failed"
-			end },
-			{ "Load", function(object)
-				object.Text = ESP:Load("default") and "Loaded" or "No save"
-				showPage()
-			end },
-			{ "Reset all", function()
-				ESP:Reset()
-				showPage()
-			end },
-		}) do
-			local object
-			object = button(window, { Position = UDim2.new(0, 12, 1, -106 + (index - 1) * 32), Size = UDim2.fromOffset(122, 26), BackgroundColor3 = CARD, TextColor3 = grey(190), Text = action[1] }, function()
-				action[2](object)
-			end)
-		end
-
-		menu.Chips = new("Frame", { Position = UDim2.fromOffset(146, 56), Size = UDim2.new(1, -156, 0, 0), BackgroundTransparency = 1 }, window)
-		menu.Body = new("ScrollingFrame", {
-			BackgroundTransparency = 1, ScrollBarThickness = 3, ScrollBarImageColor3 = grey(90),
-			CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
-		}, window)
-
-		-- dragging: sliders set menu.Drag, the top strip moves the window
-		window.InputBegan:Connect(function(input)
-			local pressed = input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
-			if pressed and input.Position.Y - window.AbsolutePosition.Y < 50 * fits then
-				local startX, startY = input.Position.X, input.Position.Y
-				local from = window.Position
-				menu.Drag = function(x, y)
-					window.Position = UDim2.new(from.X.Scale, from.X.Offset + x - startX, from.Y.Scale, from.Y.Offset + y - startY)
-				end
-			end
-		end)
-		table.insert(menu.Connections, UserInputService.InputChanged:Connect(function(input)
-			local kind = input.UserInputType
-			if menu.Drag and (kind == Enum.UserInputType.MouseMovement or kind == Enum.UserInputType.Touch) then
-				menu.Drag(input.Position.X, input.Position.Y)
-			end
-		end))
-		table.insert(menu.Connections, UserInputService.InputEnded:Connect(function(input)
-			local kind = input.UserInputType
-			if kind == Enum.UserInputType.MouseButton1 or kind == Enum.UserInputType.Touch then
-				menu.Drag = nil
-			end
-		end))
-		showPage()
-	end
-
-	function World.StepMenu(fps)
-		if not menu then
-			return
-		end
-		menu.Edge.Rotation = floor(clock * 40) % 360
-		if menu.Status then
-			menu.Status.Text = string.format("%d fps     %d targets     %d effects     quality %d%%", round(fps), #entityList, #effects, round(View.quality * 100))
-		end
-	end
-
-	-- ESP:Menu() toggles; ESP:Menu(true) and ESP:Menu(false) open and close
-	function ESP:Menu(open)
-		if open == nil then
-			open = menu == nil
-		end
-		if open and not menu then
-			assert(started, "call ESP:Start() first")
-			openMenu()
-		elseif not open and menu then
-			for _, connection in ipairs(menu.Connections) do
-				connection:Disconnect()
-			end
-			menu.Gui:Destroy()
-			menu = nil
-		end
+	function ESP:TestState()
+		return World.TestState()
 	end
 end
-setupMenu()
 
 ESP:Flag("VISIBLE", function(entity)
 	return entity.Seen
